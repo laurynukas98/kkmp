@@ -1444,3 +1444,177 @@ fn shuffle_round_trip_keeps_the_track_actually_playing() {
         "shuffle on again changed the current track"
     );
 }
+
+#[test]
+fn threaded_probe_pass_fills_metadata() {
+    let dir = fixture("probe-threads");
+    for i in 0..40 {
+        helpers::write_wav(&dir.join(format!("t{i}.wav")), 0.5);
+    }
+    let mut a = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        1,
+        true,
+        3,
+        10,
+    );
+    a.add_folder(&dir);
+    assert!(a.probe_running(), "adding with --probe starts the pass");
+    for _ in 0..2000 {
+        a.tick();
+        if !a.probe_running() {
+            break;
+        }
+    }
+    assert!(!a.probe_running(), "the metadata pass must finish");
+    let tracks = &a.playlist.tracks;
+    assert_eq!(tracks.len(), 40);
+    assert!(
+        tracks.iter().all(|t| t.duration_ms.is_some()),
+        "every track got its duration from the worker pool"
+    );
+}
+
+#[test]
+fn adding_a_cue_folder_lists_the_sheet_tracks() {
+    let dir = fixture("cue-folder");
+    helpers::write_wav(&dir.join("img.wav"), 4.0);
+    std::fs::write(
+        dir.join("img.cue"),
+        "PERFORMER \"Al\"\nTITLE \"Album\"\nFILE \"img.wav\" WAVE\n TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 00:02:00\n",
+    )
+    .unwrap();
+    let mut a = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        1,
+        false,
+        3,
+        10,
+    );
+    a.add_folder(&dir);
+    let tracks = &a.playlist.tracks;
+    assert_eq!(tracks.len(), 2, "the sheet splits the image");
+    assert_eq!(tracks[0].title.as_deref(), Some("One"));
+    assert_eq!(tracks[0].artist.as_deref(), Some("Al"));
+    assert_eq!(tracks[1].title.as_deref(), Some("Two"));
+    assert_eq!(tracks[1].start_offset_ms, Some(2_000));
+    assert_eq!(tracks[0].duration_ms, Some(2_000));
+}
+
+/// The app path must carry the pseudo-track's image slice to the worker:
+/// playing track two of a cue sheet must not play the image from zero.
+#[test]
+fn playing_a_pseudo_track_through_the_app_starts_at_its_offset() {
+    let _serial = helpers::audio_lock();
+    let dir = fixture("cue-app");
+    let wav = dir.join("image.wav");
+    helpers::write_wav(&wav, 8.0);
+    std::fs::write(
+        dir.join("image.cue"),
+        "TITLE \"Al\"\nFILE \"image.wav\" WAVE\n TRACK 01 AUDIO\n  INDEX 01 00:00:00\n TRACK 02 AUDIO\n  INDEX 01 00:02:00\n TRACK 03 AUDIO\n  INDEX 01 00:04:00\n",
+    )
+    .unwrap();
+    let mut a = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        1,
+        false,
+        3,
+        10,
+    );
+    a.add_folder(&dir);
+    assert_eq!(a.playlist.tracks.len(), 3);
+    if a.audio.simulated {
+        return; // wall-clock transport: nothing decodes
+    }
+    a.audio.set_volume(0.05);
+    // Select the second row: play_selected follows the selection, not the queue.
+    a.on_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Down,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    a.play_selected();
+    assert!(
+        a.audio.playing_index().is_some(),
+        "playback should have started"
+    );
+    let start = std::time::Instant::now();
+    let mut max_pos = std::time::Duration::ZERO;
+    let mut finished = false;
+    while start.elapsed() < std::time::Duration::from_secs(12) {
+        let pos = a.audio.position();
+        if pos > max_pos {
+            max_pos = pos;
+        }
+        for ev in a.audio.poll_events() {
+            if matches!(ev, music_player::audio::Event::Finished { .. }) {
+                finished = true;
+            }
+        }
+        if finished {
+            break;
+        }
+    }
+    assert!(finished, "the pseudo-track ends on its own");
+    assert!(
+        max_pos < std::time::Duration::from_secs(3),
+        "track two played its own two seconds, not the image's four: {max_pos:?}"
+    );
+}
+
+/// The first pseudo-track starts at 0 but still carries the sheet's end: it
+/// must stop at 2 s of an 8 s image, not play the image to the end. (A wrap
+/// that skips SkipSource for start_ms == 0 regresses exactly this.)
+#[test]
+fn playing_the_first_pseudo_track_stops_at_its_span_end() {
+    let _serial = helpers::audio_lock();
+    let dir = fixture("cue-first");
+    let wav = dir.join("image.wav");
+    helpers::write_wav(&wav, 8.0);
+    std::fs::write(
+        dir.join("image.cue"),
+        "TITLE \"Al\"\nFILE \"image.wav\" WAVE\n TRACK 01 AUDIO\n  INDEX 01 00:00:00\n TRACK 02 AUDIO\n  INDEX 01 00:02:00\n TRACK 03 AUDIO\n  INDEX 01 00:04:00\n",
+    )
+    .unwrap();
+    let mut a = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        1,
+        false,
+        3,
+        10,
+    );
+    a.add_folder(&dir);
+    assert_eq!(a.playlist.tracks.len(), 3);
+    assert_eq!(a.playlist.tracks[0].start_offset_ms, Some(0));
+    if a.audio.simulated {
+        return; // wall-clock transport: nothing decodes
+    }
+    a.audio.set_volume(0.05);
+    // Selection starts on row 1: play it without moving.
+    a.play_selected();
+    assert!(
+        a.audio.playing_index().is_some(),
+        "playback should have started"
+    );
+    let start = std::time::Instant::now();
+    let mut max_pos = std::time::Duration::ZERO;
+    let mut finished = false;
+    while start.elapsed() < std::time::Duration::from_secs(12) {
+        let pos = a.audio.position();
+        if pos > max_pos {
+            max_pos = pos;
+        }
+        for ev in a.audio.poll_events() {
+            if matches!(ev, music_player::audio::Event::Finished { .. }) {
+                finished = true;
+            }
+        }
+        if finished {
+            break;
+        }
+    }
+    assert!(finished, "the first pseudo-track ends on its own");
+    assert!(
+        max_pos < std::time::Duration::from_secs(3),
+        "track one stopped at the sheet's end, not the image's: {max_pos:?}"
+    );
+}

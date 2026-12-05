@@ -3,6 +3,7 @@ pub mod archive;
 pub mod audio;
 pub mod cli;
 pub mod cover;
+pub mod cue;
 pub mod decode;
 pub mod error;
 pub mod playlist;

@@ -20,6 +20,7 @@ path = "src/main.rs"
 
 [dependencies]
 rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
+sevenz-rust2 = "0.20.2"
 
 # Direct only to install a silent ALSA library error handler (see audio.rs);
 # rodio already pulls it in on Linux, so the lockfile does not change.
@@ -28,6 +29,7 @@ alsa-sys = "0.3"
 symphonia = { version = "0.5", features = ["all"] }
 crossterm = "0.28"
 ratatui = "0.29"
+unicode-width = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }

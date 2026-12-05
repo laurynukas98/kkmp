@@ -1,4 +1,6 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -262,6 +264,14 @@ pub struct App {
     /// Metadata pass left running after a scan, advanced a slice per frame so
     /// the UI never freezes on a large library.
     pub probe_queue: Option<ProbeQueue>,
+    /// The worker pool behind the in-flight metadata pass.
+    probe_pass: Option<ProbePass>,
+    /// Message for the loading overlay while a blocking phase runs (the
+    /// startup folder scan). `None` when nothing is loading.
+    pub loading: Option<String>,
+    /// Work main.rs hands to run_tui: the startup folder scan and the
+    /// play/pause decision, both of which need the terminal first.
+    pub startup: Option<Startup>,
     /// Size of the last drawn frame, used to map mouse clicks to rows/columns.
     pub screen: ratatui::layout::Rect,
 }
@@ -321,6 +331,9 @@ impl App {
             seek_step,
             prev_time_ms: 0,
             probe_queue: None,
+            probe_pass: None,
+            loading: None,
+            startup: None,
             screen: ratatui::layout::Rect::new(0, 0, 80, 24),
         };
         app.audio.set_volume(app.volume);
@@ -620,7 +633,73 @@ impl App {
 
     // ------------------------------------------------------------- track lookups
 
-    /// Advance the metadata pass for up to ~25 ms per tick so a huge library
+    /// Begin the incremental metadata pass. Tag and duration reads are
+    /// independent per file, so they run on a small worker pool; the UI
+    /// thread only collects results inside its tick budget.
+    fn start_probe_pass(&mut self) {
+        let total = self.visible().len();
+        if total == 0 {
+            return;
+        }
+        self.cancel_probe();
+        self.probe_queue = Some(ProbeQueue {
+            cursor: 0,
+            total,
+            updated: 0,
+            start: std::time::Instant::now(),
+            to_browse: self.browsing(),
+        });
+        // Workers read a snapshot of the tracks; indices address it - and, as
+        // long as nothing is removed mid-pass, the live playlist.
+        let tracks = Arc::new(self.visible().tracks.clone());
+        // Cue-sheet pseudo-tracks of one image share an entry: probing the
+        // image once serves them all, instead of decompressing it per track.
+        let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut seen: std::collections::HashMap<(&Path, &Option<String>), usize> =
+            std::collections::HashMap::new();
+        for i in 0..total {
+            let key: (&Path, &Option<String>) = (tracks[i].path.as_path(), &tracks[i].entry);
+            match seen.get(&key) {
+                Some(&g) => groups[g].1.push(i),
+                None => {
+                    seen.insert(key, groups.len());
+                    groups.push((i, vec![i]));
+                }
+            }
+        }
+        let pending = Arc::new(Mutex::new(groups.into_iter().rev().collect::<Vec<_>>()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 8)
+            .min(total);
+        for _ in 0..workers {
+            let (tracks, pending, stop, tx) =
+                (tracks.clone(), pending.clone(), stop.clone(), tx.clone());
+            std::thread::spawn(move || loop {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let next = pending.lock().unwrap().pop();
+                let Some((rep, members)) = next else { break };
+                let info = scanner::probe_track(&tracks[rep]);
+                for j in members {
+                    let msg = match &info {
+                        Some(info) => ProbeMsg::Hit(j, info.clone()),
+                        None => ProbeMsg::Miss,
+                    };
+                    if tx.send(msg).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        self.probe_pass = Some(ProbePass { stop, rx });
+    }
+
+    /// Collect worker results for up to ~25 ms per tick so a huge library
     /// never freezes the UI, and report progress in the status line.
     pub fn pump_probe(&mut self) {
         let Some(mut q) = self.probe_queue.take() else {
@@ -631,46 +710,28 @@ impl App {
             return;
         }
         let budget = std::time::Duration::from_millis(25);
-        let slice_start = std::time::Instant::now();
-        let len = self.visible().len();
-        while q.cursor < len {
-            let i = q.cursor;
-            let info = {
-                let tracks = &self.visible().tracks;
-                scanner::probe_track(&tracks[i])
-            };
-            if let Some(info) = info {
-                let t = &mut self.visible_mut().tracks[i];
-                let mut touched = false;
-                if t.duration_ms.is_none() && info.duration.is_some() {
-                    t.set_duration(info.duration);
-                    touched = true;
+        let t0 = std::time::Instant::now();
+        let mut pass = self.probe_pass.take();
+        if let Some(p) = pass.as_mut() {
+            loop {
+                if t0.elapsed() >= budget {
+                    break;
                 }
-                if t.title.is_none() {
-                    t.title = info.title;
-                    touched = true;
+                match p.rx.try_recv() {
+                    Ok(ProbeMsg::Hit(i, info)) => {
+                        q.cursor += 1;
+                        if let Some(t) = self.visible_mut().tracks.get_mut(i) {
+                            if apply_probe_info(t, &info) {
+                                q.updated += 1;
+                            }
+                        }
+                    }
+                    Ok(ProbeMsg::Miss) => q.cursor += 1,
+                    Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => break,
                 }
-                if t.artist.is_none() {
-                    t.artist = info.artist;
-                    touched = true;
-                }
-                if t.album.is_none() {
-                    t.album = info.album;
-                    touched = true;
-                }
-                if t.year.is_none() {
-                    t.year = info.year;
-                    touched = true;
-                }
-                if touched {
-                    q.updated += 1;
-                }
-            }
-            q.cursor += 1;
-            if slice_start.elapsed() >= budget {
-                break;
             }
         }
+        self.probe_pass = pass;
         let len = self.visible().len();
         let done = q.cursor >= len;
         let total = q.total.max(len);
@@ -678,6 +739,9 @@ impl App {
         let cursor = q.cursor;
         if done {
             self.probe_queue = None;
+            if let Some(p) = self.probe_pass.take() {
+                p.stop.store(true, Ordering::Relaxed);
+            }
             if updated > 0 {
                 self.persist_current();
             }
@@ -693,9 +757,12 @@ impl App {
     }
 
     /// Abandon an in-flight metadata pass, e.g. because the working playlist was
-    /// replaced while it was running.
+    /// replaced while it was running. The workers see the stop flag and wind down.
     pub fn cancel_probe(&mut self) {
         self.probe_queue = None;
+        if let Some(pass) = self.probe_pass.take() {
+            pass.stop.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Name to show in a header, falling back when the list was never saved.
@@ -824,12 +891,26 @@ impl App {
             return;
         }
         let tracks = scanner::scan_dir(&path, self.max_depth);
+        self.adopt_folder(&path, tracks);
+    }
+
+    /// The folder walk on its own: pure filesystem work, so run_tui can move
+    /// it to a thread and keep painting the loading screen while it runs.
+    pub fn walk_folder(&self, path: &Path) -> (std::path::PathBuf, Vec<Track>) {
+        let path = scanner::normalize_path(&path.to_string_lossy());
+        let tracks = scanner::scan_dir(&path, self.max_depth);
+        (path, tracks)
+    }
+
+    /// Everything `add_folder` does after the walk: naming, de-duplication,
+    /// queue bookkeeping, persistence and the incremental metadata pass.
+    pub fn adopt_folder(&mut self, path: &Path, tracks: Vec<Track>) {
         if tracks.is_empty() {
             self.error = Some(format!("no audio files under {}", path.display()));
             return;
         }
         if !self.browsing() && self.active.is_empty() {
-            let name = suggest_playlist_name(&path);
+            let name = suggest_playlist_name(path);
             self.active = name.clone();
             self.playlist.name = name;
         }
@@ -842,15 +923,9 @@ impl App {
         self.persist_current();
         self.rebuild_rows();
         if self.probe {
-            // Kick off an incremental metadata pass; the event loop advances it
-            // a slice at a time and reports progress in the status line.
-            self.probe_queue = Some(ProbeQueue {
-                cursor: 0,
-                total: self.visible().len(),
-                updated: 0,
-                start: std::time::Instant::now(),
-                to_browse: self.browsing(),
-            });
+            // Kick off the metadata pass on its worker pool; the event loop
+            // collects results a slice at a time and reports progress.
+            self.start_probe_pass();
             self.status = format!(
                 "Added {added} track(s) from {} ({} total) - reading durations and tags...",
                 path.display(),
@@ -1349,10 +1424,18 @@ impl App {
         self.cover = crate::cover::extract(&path, entry.as_deref());
         self.cover_bg = None;
         // play() resets the simulated clock, so the duration has to be set after.
+        // A cue-sheet pseudo-track owns a slice of the image: starting there
+        // and stopping at the sheet's end, not at the image's end.
+        let span = self.playlist.tracks[idx]
+            .start_offset_ms
+            .map(|off| crate::audio::ImageSpan {
+                start_ms: off,
+                end_ms: self.playlist.tracks[idx].duration_ms.map(|d| off + d),
+            });
         if paused {
-            self.audio.play_paused(path, entry);
+            self.audio.play_paused(path, entry, span);
         } else {
-            self.audio.play(path, entry);
+            self.audio.play(path, entry, span);
         }
         self.audio.set_sim_duration(self.duration_of(idx));
         self.sync_selection_to_now_playing();
@@ -1873,6 +1956,52 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
     let backend = CrosstermBackend::new(std::io::stdout());
     let mut terminal = Terminal::new(backend).map_err(crate::error::Error::Io)?;
 
+    // Startup work main.rs could not run before the terminal existed: the
+    // folder scan happens on a thread behind a loading screen, and the
+    // play/pause decision happens once the playlist is really there.
+    if let Some(st) = app.startup.take() {
+        if let Some(src) = &st.scan {
+            app.loading = Some(format!("Scanning {}", src.display()));
+            terminal.draw(|f| crate::ui::draw(f, app))?;
+            let depth = app.max_depth;
+            let src = src.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let path = scanner::normalize_path(&src.to_string_lossy());
+                let tracks = scanner::scan_dir(&path, depth);
+                let _ = tx.send((path, tracks));
+            });
+            loop {
+                match rx.recv_timeout(Duration::from_millis(80)) {
+                    Ok((path, tracks)) => {
+                        app.loading = None;
+                        app.adopt_folder(&path, tracks);
+                        break;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        terminal.draw(|f| crate::ui::draw(f, app))?;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        app.loading = None;
+                        break;
+                    }
+                }
+            }
+            if let Some(name) = st.new_playlist {
+                app.save_playlist(Some(name.as_str()));
+            } else if app.active.is_empty() {
+                app.error = Some("use --new <name> (or :save <name>) to keep this playlist".into());
+            }
+        }
+        if st.resumed && !st.paused {
+            // restore_session already picked the track, position and state.
+        } else if !st.paused && !app.playlist.is_empty() {
+            app.play_selected();
+        } else if st.paused {
+            app.pause();
+        }
+    }
+
     let frame_target = Duration::from_millis(120);
     // Window title follows the playing track; only repaint when it changes so
     // terminals are not spammed with escape sequences every frame.
@@ -1937,6 +2066,68 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
 }
 
 #[derive(Debug)]
+/// One worker's result: the index it probed and what it read (or nothing).
+enum ProbeMsg {
+    Hit(usize, scanner::ProbeInfo),
+    Miss,
+}
+
+/// The worker pool behind an in-flight metadata pass: shared indices to
+/// claim, a stop flag for cancellation, and the results channel.
+struct ProbePass {
+    stop: Arc<AtomicBool>,
+    rx: mpsc::Receiver<ProbeMsg>,
+}
+
+/// Fill the gaps a probe found; true when something changed.
+fn apply_probe_info(t: &mut Track, info: &scanner::ProbeInfo) -> bool {
+    let mut touched = false;
+    if let Some(off) = t.start_offset_ms {
+        // Only the last pseudo-track lacks a length: the image's probed
+        // duration is the album's, and this track's is what remains after
+        // its start offset. Deltas from the sheet stay authoritative.
+        if t.duration_ms.is_none() {
+            if let Some(dur) = info.duration {
+                t.set_duration(Some(dur.saturating_sub(Duration::from_millis(off))));
+                touched = true;
+            }
+        }
+    } else if t.duration_ms.is_none() && info.duration.is_some() {
+        t.set_duration(info.duration);
+        touched = true;
+    }
+    if t.title.is_none() {
+        t.title = info.title.clone();
+        touched = true;
+    }
+    if t.artist.is_none() {
+        t.artist = info.artist.clone();
+        touched = true;
+    }
+    if t.album.is_none() {
+        t.album = info.album.clone();
+        touched = true;
+    }
+    if t.year.is_none() {
+        t.year = info.year.clone();
+        touched = true;
+    }
+    touched
+}
+
+/// Startup work handed from main.rs to run_tui, so the folder scan can run
+/// behind a loading screen and the play decision waits for the real playlist.
+pub struct Startup {
+    /// Folder to scan before the first frame of real UI.
+    pub scan: Option<std::path::PathBuf>,
+    /// `--new <name>`: keep the scan under this playlist name.
+    pub new_playlist: Option<String>,
+    /// True when the session restore already picked a track to play.
+    pub resumed: bool,
+    /// True for `--start-paused`.
+    pub paused: bool,
+}
+
 pub struct ProbeQueue {
     pub cursor: usize,
     pub total: usize,
@@ -2528,15 +2719,16 @@ impl App {
                 None => self.error = Some("no track selected".into()),
             },
             AppCommand::Probe => {
-                let t0 = std::time::Instant::now();
-                let n = scanner::probe_all(&mut self.visible_mut().tracks);
-                if n > 0 {
-                    self.persist_current();
+                let total = self.visible().len();
+                if total == 0 {
+                    self.status = "Nothing to read metadata for".into();
+                } else {
+                    // Incremental like the add-folder pass: the loading
+                    // overlay and the status line show progress instead of
+                    // a frozen UI while the tags are read.
+                    self.start_probe_pass();
+                    self.status = format!("Reading durations and tags for {total} track(s)...");
                 }
-                self.status = format!(
-                    "Read duration/tags for {n} track(s) in {:.1}s",
-                    t0.elapsed().as_secs_f32()
-                );
             }
             AppCommand::Paths(on) => self.show_path = on,
             AppCommand::Reseed(seed) => {

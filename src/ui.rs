@@ -10,6 +10,13 @@ use crate::app::{fmt_time, fmt_time_opt, App, Col, Cols, Focus, Menu, MenuKind, 
 use crate::audio::VIZ_BANDS;
 use crate::playlist::{Playlist, RepeatMode};
 
+/// Terminal cells a string occupies: fullwidth and CJK glyphs take two,
+/// while `chars().count()` would count them as one and every pad built on it
+/// pushes later spans past the right edge.
+fn dwidth(s: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(s)
+}
+
 const PLAY: char = '\u{25b6}';
 const PAUSE: char = '\u{23f8}';
 const STOP: char = '\u{25a0}';
@@ -135,6 +142,61 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.confirm_remove.is_some() {
         // The confirm prompt is surfaced through the status line.
     }
+    if let Some(msg) = loading_message(app) {
+        draw_loading(f, &msg);
+    }
+}
+
+/// What the loading overlay should say right now, in priority order: a phase
+/// the app set explicitly, the incremental metadata pass, and the playback
+/// worker opening a track.
+fn loading_message(app: &App) -> Option<String> {
+    if let Some(m) = app.loading.as_ref() {
+        return Some(m.clone());
+    }
+    if let Some(q) = app.probe_queue.as_ref() {
+        return Some(format!("Reading titles & tags… {}/{}", q.cursor, q.total));
+    }
+    if app.audio.is_loading() {
+        return Some("Loading track…".into());
+    }
+    None
+}
+
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// A small centred panel with a spinner: the loading screen for scans, the
+/// metadata pass and track opening. Drawn last, over everything.
+fn draw_loading(f: &mut Frame, msg: &str) {
+    let area = f.area();
+    if area.width < 10 || area.height < 4 {
+        return;
+    }
+    let tick = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as usize / 80)
+        .unwrap_or(0);
+    let text = format!("{} {}", SPINNER[tick % SPINNER.len()], msg);
+    let w = (dwidth(&text) as u16 + 6).min(area.width.saturating_sub(2));
+    let rect = Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - 3) / 2,
+        width: w,
+        height: 3,
+    };
+    let block = Block::bordered();
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            text,
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .alignment(ratatui::layout::Alignment::Center),
+        inner,
+    );
 }
 
 fn draw_tabs(f: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
@@ -372,10 +434,10 @@ fn draw_now_playing(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap)
     // row it used to live on. Widths are taken before the spans move the
     // title/artist strings.
     let stats = track_stats(app);
-    let head_w = 2 + title.chars().count() + 2 + artist.chars().count();
+    let head_w = 2 + dwidth(&title) + 2 + dwidth(&artist);
     let pad = (area.width as usize)
         .saturating_sub(2)
-        .saturating_sub(head_w + stats.chars().count());
+        .saturating_sub(head_w + dwidth(&stats));
     let mut head_spans = vec![
         Span::styled(
             format!("{state} "),
@@ -1218,7 +1280,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     };
     let line = Line::from(vec![
         Span::styled(
-            truncate(&left, (status_w - 1) as usize),
+            truncate(&left, status_w.saturating_sub(1) as usize),
             Style::default().fg(Color::Black).bg(Color::Gray),
         ),
         Span::styled(hints, Style::default().fg(Color::DarkGray)),
@@ -1230,19 +1292,29 @@ fn truncate(s: &str, w: usize) -> String {
     if w == 0 {
         return String::new();
     }
-    if s.chars().count() <= w {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(w.saturating_sub(1)).collect();
-        out.push('\u{2026}');
-        out
+    if dwidth(s) <= w {
+        return s.to_string();
     }
+    // Leave one cell for the ellipsis and keep whole glyphs: a fullwidth
+    // glyph never straddles the cut.
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + cw > w.saturating_sub(1) {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('\u{2026}');
+    out
 }
 
 // ------------------------------------------------------------- overlays
 
 fn draw_notice(f: &mut Frame, text: &str, area: Rect, color: Color, title: &str) {
-    let w = (text.chars().count() as u16 + 6).min(area.width.saturating_sub(2));
+    let w = (dwidth(text) as u16 + 6).min(area.width.saturating_sub(2));
     let h = 3;
     let popup = center_rect(w.max(10), h, area);
     f.render_widget(Clear, popup);
@@ -1322,10 +1394,10 @@ fn draw_context_menu(f: &mut Frame, app: &App, menu: &Menu, area: Rect, hits: &m
 
     let text_w = entries[start..start + shown]
         .iter()
-        .map(|e| e.chars().count())
+        .map(|e| dwidth(e))
         .max()
         .unwrap_or(0)
-        .max(title.trim().chars().count());
+        .max(dwidth(title.trim()));
     let w = ((text_w + 4) as u16)
         .min(area.width.saturating_sub(1))
         .max(8);
@@ -1502,6 +1574,19 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+
+    /// Fullwidth glyphs occupy two cells, so the cut never splits one and the
+    /// result still fits the requested width.
+    #[test]
+    fn truncate_counts_fullwidth_glyphs_as_two_cells() {
+        let s = truncate("・－ab", 5);
+        assert_eq!(s, "・－…");
+        assert_eq!(dwidth(&s), 5);
+        // ASCII keeps the old behaviour: w - 1 chars plus the ellipsis.
+        assert_eq!(truncate("abcdef", 4), "abc…");
+        // Strings that fit are untouched.
+        assert_eq!(truncate("・－ab", 6), "・－ab");
+    }
 
     /// A tiny solid-colour PNG, so the background path has real art to chew on.
     fn tiny_cover() -> crate::cover::Cover {
