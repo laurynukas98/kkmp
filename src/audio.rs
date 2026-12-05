@@ -688,6 +688,15 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
                 match open_decoder(&path, entry.as_deref()) {
                     Some(dec) => {
                         current = Some((path, entry));
+                        // Pause *before* appending, not after: a fresh rodio
+                        // sink starts in the playing state, and between the
+                        // append and the step-4 sync below the device could
+                        // pull a few samples of a track that is meant to load
+                        // paused - the short blip heard when reopening a
+                        // stopped or paused session.
+                        if shared.paused.load(Ordering::SeqCst) {
+                            sink.pause();
+                        }
                         sink.append(VizSource {
                             inner: dec,
                             tap: VizTap::new(shared.viz.clone()),
