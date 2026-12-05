@@ -14,10 +14,14 @@ pub const NONE: usize = usize::MAX;
 #[derive(Debug, Clone)]
 pub enum Cmd {
     /// Play a file, or - with `entry` - the named file *inside* a zip/rar
-    /// archive at `path`.
+    /// archive at `path`. `paused` loads the track *without* starting audio,
+    /// so resuming a paused session never leaks a blip of sound: the flag is
+    /// part of the command, so the worker applies it before the first sample
+    /// instead of racing a later Pause.
     Play {
         path: PathBuf,
         entry: Option<String>,
+        paused: bool,
     },
     Pause,
     Resume,
@@ -235,19 +239,33 @@ impl Audio {
     }
 
     pub fn play(&self, path: PathBuf, entry: Option<String>) {
+        self.play_inner(path, entry, false);
+    }
+
+    /// Queue a track but keep it paused - used when restoring a session that
+    /// was paused, so nothing is heard until the user presses play.
+    pub fn play_paused(&self, path: PathBuf, entry: Option<String>) {
+        self.play_inner(path, entry, true);
+    }
+
+    fn play_inner(&self, path: PathBuf, entry: Option<String>, paused: bool) {
         if self.simulated {
             let mut sim = self.sim.lock().unwrap();
             sim.path = Some(path);
             sim.duration = None;
             sim.start = Instant::now();
             sim.offset = Duration::ZERO;
-            sim.paused = false;
+            sim.paused = paused;
             drop(sim);
-            self.shared.paused.store(false, Ordering::SeqCst);
+            self.shared.paused.store(paused, Ordering::SeqCst);
             return;
         }
-        self.shared.paused.store(false, Ordering::SeqCst);
-        self.send(Cmd::Play { path, entry });
+        self.shared.paused.store(paused, Ordering::SeqCst);
+        self.send(Cmd::Play {
+            path,
+            entry,
+            paused,
+        });
     }
 
     pub fn pause(&self) {
@@ -432,13 +450,16 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
         //    flush is never delayed behind a blocking recv.
         if matches!(phase, Phase::Idle) {
             match rx.recv_timeout(TICK) {
-                Ok(cmd) => quitting |= handle_cmd(cmd, &mut phase, &mut current, &mut pending_seek),
+                Ok(cmd) => {
+                    quitting |=
+                        handle_cmd(cmd, &mut phase, &mut current, &mut pending_seek, &shared)
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
         while let Ok(cmd) = rx.try_recv() {
-            quitting |= handle_cmd(cmd, &mut phase, &mut current, &mut pending_seek);
+            quitting |= handle_cmd(cmd, &mut phase, &mut current, &mut pending_seek, &shared);
         }
 
         // 2. Run the current phase.
@@ -449,7 +470,10 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
                 // sources, so this returns promptly).
                 sink.clear();
                 shared.position_ms.store(0, Ordering::SeqCst);
-                shared.paused.store(false, Ordering::SeqCst);
+                // The paused flag is *not* cleared here: a Play that follows
+                // this flush carries its own paused state (set in
+                // handle_cmd), and a Stop already cleared it on the UI side.
+                // Clearing here would reopen the sound-leak race.
                 // A preempted track did not finish on its own: the UI already
                 // moved on, so no Finished event here.
                 current = None;
@@ -466,7 +490,12 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
                     Some(dec) => {
                         current = Some((path, entry));
                         sink.append(dec);
-                        sink.play();
+                        // A paused load (restored session) never unpauses: the
+                        // step-4 sync below keeps the sink paused, so not one
+                        // sample reaches the device before the first resume.
+                        if !shared.paused.load(Ordering::SeqCst) {
+                            sink.play();
+                        }
                         if let Some(pos) = pending_seek.take() {
                             let _ = sink.try_seek(pos);
                         }
@@ -537,9 +566,18 @@ fn handle_cmd(
     phase: &mut Phase,
     current: &mut Option<LoadedTrack>,
     pending_seek: &mut Option<Duration>,
+    shared: &Arc<Shared>,
 ) -> bool {
     match cmd {
-        Cmd::Play { path, entry } => {
+        Cmd::Play {
+            path,
+            entry,
+            paused,
+        } => {
+            // The flag travels with the command and is applied *here*, before
+            // any decoding: a pause that arrives as a separate command could
+            // land after the worker already started sound.
+            shared.paused.store(paused, Ordering::SeqCst);
             *pending_seek = None;
             let same = current
                 .as_ref()
@@ -613,16 +651,24 @@ mod tests {
         let mut phase = Phase::Idle;
         let mut current = Some((PathBuf::from("/music/a.mp3"), None));
         let mut pending_seek = None;
+        let shared = Arc::new(Shared::default());
 
         handle_cmd(
             Cmd::Seek(Duration::from_secs(7)),
             &mut phase,
             &mut current,
             &mut pending_seek,
+            &shared,
         );
         assert!(pending_seek.is_some());
 
-        handle_cmd(Cmd::Stop, &mut phase, &mut current, &mut pending_seek);
+        handle_cmd(
+            Cmd::Stop,
+            &mut phase,
+            &mut current,
+            &mut pending_seek,
+            &shared,
+        );
         assert!(pending_seek.is_none(), "Stop must clear a queued seek");
         assert!(matches!(phase, Phase::Flush { then: None }));
     }
@@ -635,9 +681,10 @@ mod tests {
         let mut current = None;
         let mut pending_seek = None;
 
+        let shared = Arc::new(Shared::default());
         let mut quitting = false;
         for cmd in [Cmd::Seek(Duration::from_secs(3)), Cmd::Stop, Cmd::Quit] {
-            quitting |= handle_cmd(cmd, &mut phase, &mut current, &mut pending_seek);
+            quitting |= handle_cmd(cmd, &mut phase, &mut current, &mut pending_seek, &shared);
         }
         assert!(quitting);
         assert!(pending_seek.is_none());
@@ -651,14 +698,48 @@ mod tests {
         let path = PathBuf::from("/music/a.mp3");
         let mut current = Some((path.clone(), None));
         let mut pending_seek = None;
+        let shared = Arc::new(Shared::default());
 
         handle_cmd(
-            Cmd::Play { path, entry: None },
+            Cmd::Play {
+                path,
+                entry: None,
+                paused: false,
+            },
             &mut phase,
             &mut current,
             &mut pending_seek,
+            &shared,
         );
         assert!(matches!(phase, Phase::Idle));
         assert_eq!(pending_seek, Some(Duration::ZERO));
+    }
+
+    /// The paused flag rides with the command and is applied when the command
+    /// is collected - before any decoding, so the worker can never start
+    /// sound for a track that is meant to load paused.
+    #[test]
+    fn a_paused_play_command_parks_the_flag_before_loading() {
+        let mut phase = Phase::Idle;
+        let mut current = None;
+        let mut pending_seek = None;
+        let shared = Arc::new(Shared::default());
+
+        handle_cmd(
+            Cmd::Play {
+                path: PathBuf::from("/music/a.mp3"),
+                entry: None,
+                paused: true,
+            },
+            &mut phase,
+            &mut current,
+            &mut pending_seek,
+            &shared,
+        );
+        assert!(
+            shared.paused.load(Ordering::SeqCst),
+            "the flag must be set when the command is collected"
+        );
+        assert!(matches!(phase, Phase::Load(_)));
     }
 }

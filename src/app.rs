@@ -930,6 +930,13 @@ impl App {
 
     /// (Re)start whatever `queue` currently points at. `None` stops the audio.
     fn start_current<F: FnOnce(&mut App) -> Option<usize>>(&mut self, pick: F) {
+        self.start_current_with(pick, false);
+    }
+
+    /// Same, but `paused` loads the track *without* starting audio - the flag
+    /// travels inside the play command, so no sound leaks before the first
+    /// resume (restoring a paused session used to blip the track opening).
+    fn start_current_with<F: FnOnce(&mut App) -> Option<usize>>(&mut self, pick: F, paused: bool) {
         let idx = match pick(self) {
             Some(i) => i,
             None => {
@@ -969,7 +976,11 @@ impl App {
         self.cover = crate::cover::extract(&path, entry.as_deref());
         self.cover_bg = None;
         // play() resets the simulated clock, so the duration has to be set after.
-        self.audio.play(path, entry);
+        if paused {
+            self.audio.play_paused(path, entry);
+        } else {
+            self.audio.play(path, entry);
+        }
         self.audio.set_sim_duration(self.duration_of(idx));
         self.sync_selection_to_now_playing();
     }
@@ -1203,13 +1214,14 @@ impl App {
         };
         if let Some(i) = idx {
             if self.queue.jump_to(i).is_some() {
-                self.start_current(|app| app.queue.current());
+                // A session that was paused loads paused: the paused flag is
+                // part of the play command, so the sink never opens a sound
+                // window before the user presses play.
+                self.start_current_with(|app| app.queue.current(), !s.was_playing);
                 if s.position_ms > 0 {
                     self.audio.seek(Duration::from_millis(s.position_ms));
                 }
                 if !s.was_playing {
-                    // Restore paused: reopening must not blast the room.
-                    self.audio.pause();
                     self.status = format!("Resumed {name} - space to play");
                 } else {
                     self.status = format!("Resumed {name}");
