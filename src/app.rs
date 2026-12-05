@@ -904,6 +904,19 @@ impl App {
 
     /// Everything `add_folder` does after the walk: naming, de-duplication,
     /// queue bookkeeping, persistence and the incremental metadata pass.
+    /// The tail of a startup scan: adopt the scanned tracks and - for
+    /// `--new` - put the playlist on disk right away, so a `q` exit can never
+    /// lose the scan. Without `--new` the scan stays memory-only (`dirty`)
+    /// and `q` refuses to throw it away.
+    pub fn adopt_startup(&mut self, path: &Path, tracks: Vec<Track>, new_playlist: Option<&str>) {
+        self.adopt_folder(path, tracks);
+        if let Some(name) = new_playlist {
+            self.save_playlist(Some(name));
+        } else if self.active.is_empty() {
+            self.error = Some("use --new <name> (or :save <name>) to keep this playlist".into());
+        }
+    }
+
     pub fn adopt_folder(&mut self, path: &Path, tracks: Vec<Track>) {
         if tracks.is_empty() {
             self.error = Some(format!("no audio files under {}", path.display()));
@@ -1971,11 +1984,12 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
                 let tracks = scanner::scan_dir(&path, depth);
                 let _ = tx.send((path, tracks));
             });
+            let mut scanned: Option<(std::path::PathBuf, Vec<Track>)> = None;
             loop {
                 match rx.recv_timeout(Duration::from_millis(80)) {
                     Ok((path, tracks)) => {
                         app.loading = None;
-                        app.adopt_folder(&path, tracks);
+                        scanned = Some((path, tracks));
                         break;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -1987,10 +2001,8 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
                     }
                 }
             }
-            if let Some(name) = st.new_playlist {
-                app.save_playlist(Some(name.as_str()));
-            } else if app.active.is_empty() {
-                app.error = Some("use --new <name> (or :save <name>) to keep this playlist".into());
+            if let Some((path, tracks)) = scanned {
+                app.adopt_startup(&path, tracks, st.new_playlist.as_deref());
             }
         }
         if st.resumed && !st.paused {
