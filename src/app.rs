@@ -352,6 +352,33 @@ impl App {
     /// Persist the working playlist, honouring `save --as NAME` and refusing to
     /// write two files with the same name. While browsing another playlist,
     /// this saves the browsed copy (under its own name, or `NAME`).
+    /// Write the working playlist (or the browsed copy) back to disk right
+    /// after an edit, so a playlist that exists as a file never drifts from
+    /// what the player shows and never asks to be saved again. A playlist
+    /// with no file yet (a fresh scan, not named with :save / --new) keeps
+    /// the unsaved marker until the user gives it one.
+    fn persist_current(&mut self) {
+        let (pl, name) = if self.browsing() {
+            match self.browse.clone() {
+                Some(b) => {
+                    let name = b.name.clone();
+                    (b, name)
+                }
+                None => return,
+            }
+        } else {
+            (self.playlist.clone(), self.active.clone())
+        };
+        if name.is_empty() || !self.store.exists(&name) {
+            // Nothing on disk to update yet.
+            self.dirty = true;
+            return;
+        }
+        if let Err(e) = self.store.save(&pl) {
+            self.error = Some(e.to_string());
+        }
+    }
+
     pub fn save_playlist(&mut self, as_name: Option<&str>) {
         if self.browse.is_some() {
             let mut pl = self.browse.clone().expect("checked above");
@@ -522,7 +549,7 @@ impl App {
         if done {
             self.probe_queue = None;
             if updated > 0 {
-                self.dirty = true;
+                self.persist_current();
             }
             self.status = format!("{len} track(s), read metadata for {updated}");
         } else {
@@ -682,7 +709,7 @@ impl App {
                 self.queue.note_added();
             }
         }
-        self.dirty = true;
+        self.persist_current();
         self.rebuild_rows();
         if self.probe {
             // Kick off an incremental metadata pass; the event loop advances it
@@ -751,7 +778,7 @@ impl App {
             if !self.browsing() {
                 self.queue.note_added();
             }
-            self.dirty = true;
+            self.persist_current();
             self.rebuild_rows();
             self.status = format!("Added {added} track(s) from {}", path.display());
         } else {
@@ -766,31 +793,7 @@ impl App {
         };
         // The selection indexes whatever the Tracks tab shows: while browsing,
         // that is the browsed copy, not the live playlist.
-        let track = if self.browsing() {
-            self.browse
-                .as_ref()
-                .and_then(|b| b.tracks.get(idx).cloned())
-        } else {
-            self.playlist.tracks.get(idx).cloned()
-        };
-        let Some(track) = track else { return };
-        match self.store.load(playlist) {
-            Ok(mut pl) => {
-                if pl.add(track) {
-                    match self.store.save(&pl) {
-                        Ok(_) => {
-                            self.status = format!("Added to {playlist} (now {} tracks)", pl.len());
-                            self.refresh_playlists();
-                            self.dirty = true;
-                        }
-                        Err(e) => self.error = Some(e.to_string()),
-                    }
-                } else {
-                    self.status = format!("{playlist} already contains that track");
-                }
-            }
-            Err(e) => self.error = Some(e.to_string()),
-        }
+        self.copy_track_to(idx, !self.browsing(), playlist);
     }
 
     /// Every saved playlist the context menu can offer as an "add to" target:
@@ -941,6 +944,10 @@ impl App {
 
     /// Copy a track (from the live or a browsed playlist) into another saved
     /// playlist, without touching the source.
+    /// Copy a track (from the live or a browsed playlist) into another saved
+    /// playlist, without touching the source. When the target is the playlist
+    /// that is playing, the in-memory live copy grows with it (queue included),
+    /// so the Now Playing section shows the new track right away.
     fn copy_track_to(&mut self, index: usize, live: bool, playlist: &str) {
         let track = if live {
             self.playlist.tracks.get(index).cloned()
@@ -952,10 +959,17 @@ impl App {
         let Some(track) = track else { return };
         match self.store.load(playlist) {
             Ok(mut pl) => {
-                if pl.add(track) {
+                if pl.add(track.clone()) {
                     match self.store.save(&pl) {
                         Ok(_) => {
                             self.status = format!("Added to {playlist} (now {} tracks)", pl.len());
+                            if playlist == self.active && self.playlist.add(track) {
+                                // The target is the live playlist: grow the
+                                // in-memory copy and the queue to match, or
+                                // Now Playing keeps showing the old list.
+                                self.queue.note_added();
+                                self.rebuild_rows();
+                            }
                             self.refresh_playlists();
                         }
                         Err(e) => self.error = Some(e.to_string()),
@@ -1028,7 +1042,7 @@ impl App {
         if live {
             self.queue.note_removed(index);
         }
-        self.dirty = true;
+        self.persist_current();
         self.rebuild_rows();
         if is_playing {
             // Editing away the track that is playing must not leave the audio
@@ -1090,7 +1104,7 @@ impl App {
         if live {
             self.queue.note_swapped(idx, to);
         }
-        self.dirty = true;
+        self.persist_current();
         self.status = if delta < 0 {
             "Moved up".to_string()
         } else {
@@ -1102,7 +1116,7 @@ impl App {
         let live = !self.browsing();
         let playing = if live { self.current_index() } else { None };
         self.visible_mut().sort_tracks();
-        self.dirty = true;
+        self.persist_current();
         if live {
             // The indices moved, so rebuild the order and jump back to the
             // track that was playing.
@@ -1129,7 +1143,7 @@ impl App {
         self.cancel_probe();
         self.playlist.clear();
         self.queue.note_cleared();
-        self.dirty = true;
+        self.persist_current();
         self.rebuild_rows();
         self.status = "Cleared all tracks".into();
     }
@@ -2358,7 +2372,9 @@ impl App {
             AppCommand::Probe => {
                 let t0 = std::time::Instant::now();
                 let n = scanner::probe_all(&mut self.visible_mut().tracks);
-                self.dirty = n > 0;
+                if n > 0 {
+                    self.persist_current();
+                }
                 self.status = format!(
                     "Read duration/tags for {n} track(s) in {:.1}s",
                     t0.elapsed().as_secs_f32()

@@ -743,7 +743,16 @@ fn editing_a_browsed_playlist_does_not_touch_the_live_one() {
     assert_eq!(a.visible().len(), 3);
     assert_eq!(a.playlist.len(), live_len, "the live list is untouched");
     assert!(a.audio.playing_index().is_some(), "playback continues");
-    assert!(a.dirty, "browsing edits still count as unsaved work");
+    assert!(
+        !a.dirty,
+        "the edit autosaved: a playlist that exists on disk is never 'unsaved'"
+    );
+    let on_disk = a.store.load("other").unwrap();
+    assert_eq!(
+        on_disk.len(),
+        3,
+        "the browsed edit persisted straight to its file"
+    );
 }
 
 // ------------------------------------------------------------------ mouse
@@ -1235,7 +1244,11 @@ fn while_browsing_another_playlist_the_playing_one_is_an_add_target() {
     assert!(a.menu.is_none());
     let pl = a.store.load("Test").unwrap();
     assert_eq!(pl.len(), 3, "the track was copied into the live playlist");
-    assert_eq!(a.playlist.len(), 2, "the in-memory live list is untouched");
+    assert_eq!(
+        a.playlist.len(),
+        3,
+        "the in-memory live list grew too, so Now Playing shows it"
+    );
 }
 
 #[test]
@@ -1264,4 +1277,49 @@ fn the_add_to_command_copies_the_browsed_track_not_the_live_one() {
         pl.tracks[0].path, wav,
         "the browsed track was copied, not the live one at the same index"
     );
+}
+
+#[test]
+fn edits_to_a_saved_playlist_persist_immediately() {
+    // Autosave: a playlist that exists on disk never shows the unsaved flag,
+    // and every edit lands in its file without :save.
+    let dir = fixture("autosave");
+    let mut a = app_in(&dir, 3);
+    a.playlist.name = "Auto".into();
+    a.active = "Auto".into();
+    a.store.save(&a.playlist.clone()).unwrap();
+    a.refresh_playlists();
+
+    a.track_state.select(Some(0));
+    a.remove_track(0, true);
+    assert!(!a.dirty, "a saved playlist is never 'unsaved'");
+    assert_eq!(a.store.load("Auto").unwrap().len(), 2, "removal persisted");
+
+    a.track_state.select(Some(0));
+    a.move_selected(1, false);
+    let on_disk = a.store.load("Auto").unwrap();
+    assert_eq!(on_disk.len(), a.playlist.len());
+    assert_eq!(
+        on_disk.tracks[0].path, a.playlist.tracks[0].path,
+        "the file mirrors the live list after a move"
+    );
+
+    a.run_command(":sort");
+    assert_eq!(
+        a.store.load("Auto").unwrap().len(),
+        a.playlist.len(),
+        "sorting persisted too"
+    );
+    assert!(!a.dirty);
+}
+
+#[test]
+fn a_fresh_playlist_still_needs_a_name_before_it_persists() {
+    // The unsaved marker only survives for playlists with no file yet: a
+    // fresh scan has nowhere to autosave to until :save names it.
+    let mut a = app("fresh", 2);
+    assert!(a.active.is_empty() || !a.store.exists(&a.active));
+    a.track_state.select(Some(0));
+    a.remove_track(0, true);
+    assert!(a.dirty, "nothing on disk yet: the unsaved marker stays");
 }

@@ -97,7 +97,7 @@ Press `?` in the app at any time for the full overlay.
 | `/text` | filter (`esc` clears) |
 | `u` / `d` · `x` | move / remove the selected track |
 | `enter` | open a playlist · play a track |
-| `q` / `esc` | quit (asks first if you have unsaved edits) |
+| `q` / `esc` | quit (asks first only about a playlist that has no file yet) |
 | `ctrl-c` | quit immediately |
 
 The mouse works too: click to select, double-click to play or open,
@@ -130,6 +130,13 @@ Press `:` to open the command line (`:help` lists everything). The common ones:
   what the Tracks tab is showing.
 
 Playlists live in `~/.config/kkmp/playlists/*.json` — plain, editable JSON.
+
+**Autosave** — once a playlist exists on disk, every edit persists right away:
+removing, moving, sorting, clearing and copying tracks into it all write the
+file immediately, and the in-memory list (and Now Playing) always matches it.
+The unsaved marker only remains for a fresh scan that has no file yet — name
+it with `:save` / `w` / `--new` and it joins the autosaved world. There is no
+undo: an edit is permanent once made.
 Use `--config <dir>` for separate libraries.
 
 ## No sound?
