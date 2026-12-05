@@ -921,9 +921,12 @@ fn handle_cmd(
             // land after the worker already started sound.
             shared.paused.store(paused, Ordering::SeqCst);
             *pending_seek = None;
+            // The slice is part of the identity: every pseudo-track of one
+            // image shares path and entry, so without it changing pseudo-track
+            // would look like re-selecting the current one ("restart from 0").
             let same = current
                 .as_ref()
-                .is_some_and(|c| c.0 == path && c.1 == entry);
+                .is_some_and(|c| c.0 == path && c.1 == entry && c.2 == span);
             if same {
                 // Re-selecting what is already playing means "restart from 0".
                 *pending_seek = Some(Duration::ZERO);
@@ -1070,6 +1073,51 @@ mod tests {
         );
         s.try_seek(Duration::from_millis(2_500)).unwrap();
         assert!(s.next().is_none(), "past the span's end there is nothing");
+    }
+
+    /// Pseudo-tracks of one image share path and entry; changing from one to
+    /// another must load the new slice, not "restart" the current one.
+    #[test]
+    fn a_different_pseudo_track_of_the_same_image_is_a_new_track() {
+        let mut phase = Phase::Idle;
+        let path = PathBuf::from("/music/image.flac");
+        let mut current = Some((
+            path.clone(),
+            None,
+            Some(ImageSpan {
+                start_ms: 0,
+                end_ms: Some(240_000),
+            }),
+        ));
+        let mut pending_seek = None;
+        let shared = Arc::new(Shared::default());
+
+        handle_cmd(
+            Cmd::Play {
+                path,
+                entry: None,
+                paused: false,
+                span: Some(ImageSpan {
+                    start_ms: 240_000,
+                    end_ms: Some(480_000),
+                }),
+            },
+            &mut phase,
+            &mut current,
+            &mut pending_seek,
+            &shared,
+        );
+        // current.is_some(), so the new slice loads after a flush - the point
+        // is that it is NOT the restart branch (a queued seek to zero).
+        assert!(
+            matches!(&phase, Phase::Flush { then: Some(t) } if t.2
+                == Some(ImageSpan { start_ms: 240_000, end_ms: Some(480_000) })),
+            "the new slice must queue after a flush, not restart"
+        );
+        assert!(
+            pending_seek.is_none(),
+            "no restart seek for a different slice"
+        );
     }
 
     /// A `Seek` and a `Stop` can land in the same worker tick (the `try_recv`

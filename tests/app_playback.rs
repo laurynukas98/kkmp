@@ -1500,3 +1500,63 @@ fn adding_a_cue_folder_lists_the_sheet_tracks() {
     assert_eq!(tracks[1].start_offset_ms, Some(2_000));
     assert_eq!(tracks[0].duration_ms, Some(2_000));
 }
+
+/// The app path must carry the pseudo-track's image slice to the worker:
+/// playing track two of a cue sheet must not play the image from zero.
+#[test]
+fn playing_a_pseudo_track_through_the_app_starts_at_its_offset() {
+    let _serial = helpers::audio_lock();
+    let dir = fixture("cue-app");
+    let wav = dir.join("image.wav");
+    helpers::write_wav(&wav, 8.0);
+    std::fs::write(
+        dir.join("image.cue"),
+        "TITLE \"Al\"\nFILE \"image.wav\" WAVE\n TRACK 01 AUDIO\n  INDEX 01 00:00:00\n TRACK 02 AUDIO\n  INDEX 01 00:02:00\n TRACK 03 AUDIO\n  INDEX 01 00:04:00\n",
+    )
+    .unwrap();
+    let mut a = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        1,
+        false,
+        3,
+        10,
+    );
+    a.add_folder(&dir);
+    assert_eq!(a.playlist.tracks.len(), 3);
+    if a.audio.simulated {
+        return; // wall-clock transport: nothing decodes
+    }
+    a.audio.set_volume(0.05);
+    // Select the second row: play_selected follows the selection, not the queue.
+    a.on_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Down,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    a.play_selected();
+    assert!(
+        a.audio.playing_index().is_some(),
+        "playback should have started"
+    );
+    let start = std::time::Instant::now();
+    let mut max_pos = std::time::Duration::ZERO;
+    let mut finished = false;
+    while start.elapsed() < std::time::Duration::from_secs(12) {
+        let pos = a.audio.position();
+        if pos > max_pos {
+            max_pos = pos;
+        }
+        for ev in a.audio.poll_events() {
+            if matches!(ev, music_player::audio::Event::Finished { .. }) {
+                finished = true;
+            }
+        }
+        if finished {
+            break;
+        }
+    }
+    assert!(finished, "the pseudo-track ends on its own");
+    assert!(
+        max_pos < std::time::Duration::from_secs(3),
+        "track two played its own two seconds, not the image's four: {max_pos:?}"
+    );
+}
