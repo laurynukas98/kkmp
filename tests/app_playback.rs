@@ -1420,3 +1420,27 @@ fn the_column_choice_survives_a_restart() {
     );
     assert!(!b.cols.format, "untouched columns stay at their default");
 }
+
+#[test]
+fn shuffle_round_trip_keeps_the_track_actually_playing() {
+    let mut a = app("shuffle-round-trip", 11);
+    a.queue.jump_to(0);
+    a.audio.set_playing_index(0);
+    // Shuffle on, then change song - the reported sequence.
+    a.toggle_shuffle();
+    a.next_track();
+    let mid = a.current_index().unwrap();
+    // Off and on again must leave the *same* track as current.
+    a.toggle_shuffle();
+    assert_eq!(
+        a.current_index(),
+        Some(mid),
+        "shuffle off changed the current track"
+    );
+    a.toggle_shuffle();
+    assert_eq!(
+        a.current_index(),
+        Some(mid),
+        "shuffle on again changed the current track"
+    );
+}

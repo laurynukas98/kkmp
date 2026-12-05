@@ -122,6 +122,14 @@ impl Queue {
         self.shuffle = shuffle;
         // Re-order, but move the *currently playing* track to the front of the
         // cursor position so the audio does not jump underneath the listener.
+        self.rebuild_keeping_current();
+    }
+
+    /// Rebuild the play order while keeping the track under the cursor the
+    /// current one: the identity of what is playing lives only implicitly in
+    /// `order[cursor]`, so any rebuild that forgets this swaps tracks
+    /// underneath the listener.
+    fn rebuild_keeping_current(&mut self) {
         let current = self.current();
         let old_cursor = self.cursor;
         self.rebuild();
@@ -147,7 +155,10 @@ impl Queue {
 
     pub fn reseed(&mut self, seed: u64) {
         self.seed = seed;
-        self.rebuild();
+        // A plain rebuild would reinterpret the cursor against the fresh
+        // order and swap what is playing underneath the listener; keep the
+        // track under the cursor instead.
+        self.rebuild_keeping_current();
     }
 
     pub fn generation(&self) -> u64 {
