@@ -18,11 +18,15 @@
 //! * **rar** - the pure-Rust reader can only stream an entry start-to-finish,
 //!   so the entry is decompressed into memory once when playback starts. RAM,
 //!   not disk: no temp files, no extraction artifacts.
-//! * **7z** - same treatment as rar: the entry is decompressed into memory
-//!   when playback starts. Solid 7z archives (the common shape of packed
-//!   album releases) decode everything before the requested file first, so
-//!   the last track of a ten-track solid album pays for the first nine - a
-//!   one-off cost at track change, never repeated during playback.
+//! * **7z, stored (uncompressed) entry in a non-solid archive** - the entry's
+//!   bytes sit verbatim in the archive at a known offset, so reads and seeks
+//!   go straight to the file: no decompression and no buffering at all.
+//! * **7z, compressed or solid** - same treatment as rar: the entry is
+//!   decompressed into memory when playback starts. Solid 7z archives (the
+//!   common shape of packed album releases) decode everything before the
+//!   requested file first, so the last track of a ten-track solid album pays
+//!   for the first nine - a one-off cost at track change, never repeated
+//!   during playback.
 
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
@@ -338,15 +342,67 @@ impl MediaSource for EntryReader {
 pub enum EntrySource {
     /// Zip entry, decoded lazily.
     Zip(EntryReader),
+    /// A 7z entry stored verbatim (method Copy) in a non-solid archive: the
+    /// bytes sit in the file at a known offset, so reads and seeks go straight
+    /// to disk - no decompression, no buffering.
+    Direct(Direct7z),
     /// Rar or 7z entry, decompressed into memory up front (neither reader
     /// can seek into the middle of a compressed stream).
     Mem(Cursor<Vec<u8>>),
+}
+
+/// A 7z entry stored verbatim in the archive file: a window onto the packed
+/// stream, which *is* the entry. Seeking is O(1) because nothing is transformed.
+pub struct Direct7z {
+    file: File,
+    /// Absolute file offset of the entry's first byte.
+    offset: u64,
+    /// Entry length in bytes.
+    len: u64,
+    /// Bytes consumed so far, relative to `offset`.
+    pos: u64,
+}
+
+impl Read for Direct7z {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = buf.len().min((self.len - self.pos) as usize);
+        if n == 0 {
+            return Ok(0);
+        }
+        self.file.seek(SeekFrom::Start(self.offset + self.pos))?;
+        let n = self.file.by_ref().take(n as u64).read(buf)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Direct7z {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(p) => p as i64,
+            SeekFrom::End(p) => self.len as i64 + p,
+            SeekFrom::Current(p) => self.pos as i64 + p,
+        };
+        // Clamped like a Cursor: past the end is allowed, reads then yield 0.
+        self.pos = target.max(0) as u64;
+        Ok(self.pos)
+    }
+}
+
+impl MediaSource for Direct7z {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.len)
+    }
 }
 
 impl Read for EntrySource {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             EntrySource::Zip(r) => r.read(buf),
+            EntrySource::Direct(d) => d.read(buf),
             EntrySource::Mem(c) => c.read(buf),
         }
     }
@@ -356,6 +412,7 @@ impl Seek for EntrySource {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         match self {
             EntrySource::Zip(r) => r.seek(pos),
+            EntrySource::Direct(d) => d.seek(pos),
             EntrySource::Mem(c) => c.seek(pos),
         }
     }
@@ -368,6 +425,7 @@ impl MediaSource for EntrySource {
     fn byte_len(&self) -> Option<u64> {
         match self {
             EntrySource::Zip(r) => r.byte_len(),
+            EntrySource::Direct(d) => d.byte_len(),
             EntrySource::Mem(c) => Some(c.get_ref().len() as u64),
         }
     }
@@ -388,9 +446,10 @@ pub fn open_entry(archive: &Path, entry: &str) -> io::Result<EntrySource> {
         "rar" => Ok(EntrySource::Mem(Cursor::new(rar_entry_bytes(
             archive, entry,
         )?))),
-        "7z" => Ok(EntrySource::Mem(Cursor::new(sevenz_entry_bytes(
-            archive, entry,
-        )?))),
+        "7z" => Ok(match sevenz_direct(archive, entry)? {
+            Some(src) => src,
+            None => EntrySource::Mem(Cursor::new(sevenz_entry_bytes(archive, entry)?)),
+        }),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("not an archive: {}", archive.display()),
@@ -416,6 +475,54 @@ fn rar_entry_bytes(archive: &Path, entry: &str) -> io::Result<Vec<u8>> {
     rar.extract(idx, &mut out)
         .map_err(|e| io::Error::other(e.to_string()))?;
     Ok(out)
+}
+
+/// A stored (method Copy) entry of a non-solid 7z needs no decoder at all:
+/// its bytes sit verbatim in the file, so playback can read and seek them
+/// directly instead of buffering the whole entry. `Ok(None)` means the entry
+/// needs the decompressing fallback; anything worse than that is an error.
+fn sevenz_direct(archive: &Path, entry: &str) -> io::Result<Option<EntrySource>> {
+    let head = sevenz_rust2::Archive::open(archive).map_err(io::Error::other)?;
+    // Solid blocks mix several files into one packed stream: no single offset.
+    if head.is_solid {
+        return Ok(None);
+    }
+    let Some(file_index) = head.files.iter().position(|f| f.name == entry) else {
+        return Ok(None);
+    };
+    let file = &head.files[file_index];
+    if !file.has_stream {
+        return Ok(None);
+    }
+    // Only the COPY codec is a verbatim window; anything compressed needs a
+    // decoder stack sevenz-rust2 keeps private.
+    let reader = sevenz_rust2::ArchiveReader::open(archive, sevenz_rust2::Password::empty())
+        .map_err(io::Error::other)?;
+    let mut methods = Vec::new();
+    reader
+        .file_compression_methods(entry, &mut methods)
+        .map_err(io::Error::other)?;
+    if methods != vec![sevenz_rust2::EncoderMethod::COPY] {
+        return Ok(None);
+    }
+    let Some(block_index) = head.stream_map.file_block_index[file_index] else {
+        return Ok(None);
+    };
+    let pack_index = head.stream_map.block_first_pack_stream_index()[block_index];
+    // The pack stream must be exactly this entry and nothing else: same stored
+    // length. A mismatch means the offsets do not describe a lone stored file.
+    if head.pack_sizes().get(pack_index).copied() != Some(file.size) {
+        return Ok(None);
+    }
+    let offset = sevenz_rust2::SIGNATURE_HEADER_SIZE
+        + head.pack_pos()
+        + head.stream_map.pack_stream_offsets()[pack_index];
+    Ok(Some(EntrySource::Direct(Direct7z {
+        file: File::open(archive)?,
+        offset,
+        len: file.size,
+        pos: 0,
+    })))
 }
 
 /// Decompress one 7z entry fully into memory (7z streams cannot seek).
@@ -542,6 +649,78 @@ mod tests {
         .unwrap();
         w.finish().unwrap();
         path
+    }
+
+    /// A 7z whose entries are stored verbatim (method Copy), the shape most
+    /// archive tools produce for already-compressed audio.
+    fn make_stored_7z(dir: &Path) -> std::path::PathBuf {
+        let path = dir.join("stored.7z");
+        let file = File::create(&path).unwrap();
+        let mut w = sevenz_rust2::ArchiveWriter::new(file).unwrap();
+        w.set_content_methods(vec![sevenz_rust2::EncoderConfiguration::new(
+            sevenz_rust2::EncoderMethod::COPY,
+        )]);
+        let data: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+        w.push_archive_entry(
+            sevenz_rust2::ArchiveEntry::new_file("album/01 - one.wav"),
+            Some(Cursor::new(data.clone())),
+        )
+        .unwrap();
+        w.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn stored_7z_entries_stream_straight_from_the_file() {
+        let dir = std::env::temp_dir().join(format!("kkmp_7z_direct_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = make_stored_7z(&dir);
+        let mut src = open_entry(&path, "album/01 - one.wav").unwrap();
+        assert!(
+            matches!(src, EntrySource::Direct(_)),
+            "a stored entry of a non-solid 7z must not be buffered"
+        );
+        assert_eq!(src.byte_len(), Some(300_000));
+        let mut all = Vec::new();
+        src.read_to_end(&mut all).unwrap();
+        assert_eq!(
+            all,
+            (0..300_000).map(|i| (i % 251) as u8).collect::<Vec<u8>>()
+        );
+        // Seeks are O(1) windows into the file: jump around and re-read.
+        let mut src = open_entry(&path, "album/01 - one.wav").unwrap();
+        let mut tmp = vec![0u8; 16];
+        src.read_exact(&mut tmp).unwrap();
+        src.seek(SeekFrom::Start(250_000)).unwrap();
+        let mut mid = vec![0u8; 16];
+        src.read_exact(&mut mid).unwrap();
+        assert_eq!(
+            mid,
+            (250_000..250_016)
+                .map(|i| (i % 251) as u8)
+                .collect::<Vec<u8>>()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn compressed_7z_entries_fall_back_to_memory() {
+        let dir = std::env::temp_dir().join(format!("kkmp_7z_fb_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // make_7z writes with the writer's default (LZMA2).
+        let path = make_7z(&dir);
+        let mut src = open_entry(&path, "album/01 - one.wav").unwrap();
+        assert!(
+            matches!(src, EntrySource::Mem(_)),
+            "a compressed entry still needs the decompressing fallback"
+        );
+        let mut all = Vec::new();
+        src.read_to_end(&mut all).unwrap();
+        assert_eq!(
+            all,
+            (0..300_000).map(|i| (i % 251) as u8).collect::<Vec<u8>>()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
