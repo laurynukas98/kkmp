@@ -1406,10 +1406,11 @@ impl App {
         self.cover = crate::cover::extract(&path, entry.as_deref());
         self.cover_bg = None;
         // play() resets the simulated clock, so the duration has to be set after.
+        let offset = self.playlist.tracks[idx].start_offset_ms;
         if paused {
-            self.audio.play_paused(path, entry);
+            self.audio.play_paused(path, entry, offset);
         } else {
-            self.audio.play(path, entry);
+            self.audio.play(path, entry, offset);
         }
         self.audio.set_sim_duration(self.duration_of(idx));
         self.sync_selection_to_now_playing();
@@ -2056,7 +2057,14 @@ struct ProbePass {
 /// Fill the gaps a probe found; true when something changed.
 fn apply_probe_info(t: &mut Track, info: &scanner::ProbeInfo) -> bool {
     let mut touched = false;
-    if t.duration_ms.is_none() && info.duration.is_some() {
+    if let Some(off) = t.start_offset_ms {
+        // The image's probed duration is the album's; a pseudo-track's is
+        // what remains after its start offset.
+        if let Some(dur) = info.duration {
+            t.set_duration(Some(dur.saturating_sub(Duration::from_millis(off))));
+            touched = true;
+        }
+    } else if t.duration_ms.is_none() && info.duration.is_some() {
         t.set_duration(info.duration);
         touched = true;
     }

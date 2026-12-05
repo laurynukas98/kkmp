@@ -43,7 +43,15 @@ impl Playlist {
 
     /// Add a track unless it is already present. Returns true when inserted.
     pub fn add(&mut self, track: Track) -> bool {
-        if self.contains(&track.path) {
+        // Cue-sheet pseudo-tracks share one image path, so the path alone is
+        // not the identity: an entry inside an archive, and a start offset
+        // into that entry, make two pseudo-tracks of one image distinct.
+        let dup = self.tracks.iter().any(|t| {
+            t.path == track.path
+                && t.entry == track.entry
+                && t.start_offset_ms == track.start_offset_ms
+        });
+        if dup {
             return false;
         }
         self.tracks.push(track);

@@ -43,6 +43,11 @@ pub struct Track {
     /// entry its compressed (packed) size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_size: Option<u64>,
+    /// Start offset into a shared album image: a cue-sheet pseudo-track plays
+    /// from this point on, so playback discards the audio before it. Old
+    /// playlists without the field deserialize as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_offset_ms: Option<u64>,
 }
 
 impl Track {

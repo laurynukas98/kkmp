@@ -1,6 +1,9 @@
 use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use crate::cue;
 
 use symphonia::core::codecs::CODEC_TYPE_NULL;
 use symphonia::core::formats::{FormatOptions, FormatReader};
@@ -28,10 +31,114 @@ pub fn scan_dir(root: &Path, max_depth: usize) -> Vec<Track> {
                 }
             }
         }
-        return out;
+        return expand_cues(out);
     }
     walk(root, 0, max_depth, &mut out);
     out.sort_by(|a, b| a.path.cmp(&b.path));
+    expand_cues(out)
+}
+
+/// Replace album images that ship a cue sheet with one pseudo-track per sheet
+/// track: titles and performers come from the sheet, and each pseudo-track
+/// carries the offset into the shared image where it starts. Images without a
+/// sheet (or with a sheet that splits nothing) pass through untouched.
+pub fn expand_cues(tracks: Vec<Track>) -> Vec<Track> {
+    let mut cache: std::collections::HashMap<PathBuf, Vec<cue::CueSheet>> =
+        std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(tracks.len());
+    for t in tracks {
+        let (container, image) = match &t.entry {
+            Some(e) => (t.path.clone(), e.clone()),
+            None => (
+                t.path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf(),
+                t.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ),
+        };
+        let sheets = cache
+            .entry(container.clone())
+            .or_insert_with(|| load_cues(&container, t.entry.is_some()));
+        let sheet = sheets
+            .iter()
+            .find(|s| s.file.as_deref().is_some_and(|f| cue::same_name(f, &image)))
+            .filter(|s| s.tracks.len() > 1);
+        let Some(sheet) = sheet else {
+            out.push(t);
+            continue;
+        };
+        for (i, ct) in sheet.tracks.iter().enumerate() {
+            // The last track's length is the image's - only the probe knows it.
+            let dur = sheet
+                .tracks
+                .get(i + 1)
+                .map(|n| n.offset_ms.saturating_sub(ct.offset_ms));
+            out.push(Track {
+                path: t.path.clone(),
+                entry: t.entry.clone(),
+                title: ct.title.clone(),
+                artist: ct.performer.clone().or_else(|| sheet.artist.clone()),
+                album: sheet.album.clone(),
+                duration_ms: dur,
+                start_offset_ms: Some(ct.offset_ms),
+                file_size: t.file_size,
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
+
+/// Cue sheets sharing a container with the image: sibling files on disk, or
+/// entries inside the archive. Unreadable or malformed sheets are skipped.
+fn load_cues(container: &Path, in_archive: bool) -> Vec<cue::CueSheet> {
+    let mut out = Vec::new();
+    let mut push = |bytes: &[u8]| {
+        if let Some(text) = cue::decode(bytes) {
+            if let Some(sheet) = cue::parse(&text) {
+                out.push(sheet);
+            }
+        }
+    };
+    if in_archive {
+        let Ok(entries) = archive::list_all(container) else {
+            return out;
+        };
+        for e in entries {
+            if !e.name.to_ascii_lowercase().ends_with(".cue") {
+                continue;
+            }
+            let Ok(src) = archive::open_entry(container, &e.name) else {
+                continue;
+            };
+            let mut buf = Vec::new();
+            // A sheet is text; anything bigger is not one.
+            if src.take(4 << 20).read_to_end(&mut buf).is_ok() {
+                push(&buf);
+            }
+        }
+    } else {
+        let Ok(rd) = std::fs::read_dir(container) else {
+            return out;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(".cue")
+            {
+                continue;
+            }
+            if let Ok(buf) = std::fs::read(&path) {
+                push(&buf);
+            }
+        }
+    }
     out
 }
 
@@ -375,6 +482,90 @@ pub fn suggest_playlist_name(root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TWO_TRACK_CUE: &str = "PERFORMER \"Al\"
+TITLE \"Album\"
+FILE \"img.wav\" WAVE
+ TRACK 01 AUDIO
+  TITLE \"One\"
+  INDEX 01 00:00:00
+ TRACK 02 AUDIO
+  TITLE \"Two\"
+  INDEX 01 00:02:00
+";
+
+    #[test]
+    fn a_sibling_cue_expands_the_image_into_pseudo_tracks() {
+        let dir = std::env::temp_dir().join(format!("kkmp_cue_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("img.wav"), b"x").unwrap();
+        std::fs::write(dir.join("img.cue"), TWO_TRACK_CUE).unwrap();
+        let tracks = scan_dir(&dir, 1);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].title.as_deref(), Some("One"));
+        assert_eq!(tracks[0].artist.as_deref(), Some("Al"));
+        assert_eq!(tracks[0].album.as_deref(), Some("Album"));
+        assert_eq!(tracks[0].start_offset_ms, Some(0));
+        assert_eq!(tracks[1].title.as_deref(), Some("Two"));
+        assert_eq!(tracks[1].start_offset_ms, Some(2_000));
+        // The last track's length is the image's, and only the probe knows it.
+        assert_eq!(tracks[1].duration_ms, None);
+        assert_eq!(tracks[0].duration_ms, Some(2_000));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_image_without_a_cue_stays_one_track() {
+        let dir = std::env::temp_dir().join(format!("kkmp_nocue_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("img.wav"), b"x").unwrap();
+        // A sheet for some *other* image: it must not touch this one.
+        std::fs::write(
+            dir.join("other.cue"),
+            TWO_TRACK_CUE.replace("img.wav", "gone.wav"),
+        )
+        .unwrap();
+        let tracks = scan_dir(&dir, 1);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].start_offset_ms, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A 7z holding the image and its sheet: expansion must look inside too.
+    fn make_cued_7z(dir: &Path) -> PathBuf {
+        let path = dir.join("album.7z");
+        let file = File::create(&path).unwrap();
+        let mut w = sevenz_rust2::ArchiveWriter::new(file).unwrap();
+        w.push_archive_entry(
+            sevenz_rust2::ArchiveEntry::new_file("img.wav"),
+            Some(std::io::Cursor::new(vec![7u8; 1000])),
+        )
+        .unwrap();
+        w.push_archive_entry(
+            sevenz_rust2::ArchiveEntry::new_file("img.cue"),
+            Some(std::io::Cursor::new(TWO_TRACK_CUE.as_bytes().to_vec())),
+        )
+        .unwrap();
+        w.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn a_cue_inside_a_7z_expands_the_entry_too() {
+        let dir = std::env::temp_dir().join(format!("kkmp_cue7z_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = make_cued_7z(&dir);
+        let tracks = scan_dir(&dir, 1);
+        assert_eq!(tracks.len(), 2);
+        assert!(tracks.iter().all(|t| t.path == archive));
+        assert!(tracks.iter().all(|t| t.entry.as_deref() == Some("img.wav")));
+        assert_eq!(tracks[0].title.as_deref(), Some("One"));
+        assert_eq!(tracks[1].start_offset_ms, Some(2_000));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn is_audio_file_checks_extension_case() {

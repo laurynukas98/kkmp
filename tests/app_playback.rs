@@ -1474,3 +1474,29 @@ fn threaded_probe_pass_fills_metadata() {
         "every track got its duration from the worker pool"
     );
 }
+
+#[test]
+fn adding_a_cue_folder_lists_the_sheet_tracks() {
+    let dir = fixture("cue-folder");
+    helpers::write_wav(&dir.join("img.wav"), 4.0);
+    std::fs::write(
+        dir.join("img.cue"),
+        "PERFORMER \"Al\"\nTITLE \"Album\"\nFILE \"img.wav\" WAVE\n TRACK 01 AUDIO\n  TITLE \"One\"\n  INDEX 01 00:00:00\n TRACK 02 AUDIO\n  TITLE \"Two\"\n  INDEX 01 00:02:00\n",
+    )
+    .unwrap();
+    let mut a = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        1,
+        false,
+        3,
+        10,
+    );
+    a.add_folder(&dir);
+    let tracks = &a.playlist.tracks;
+    assert_eq!(tracks.len(), 2, "the sheet splits the image");
+    assert_eq!(tracks[0].title.as_deref(), Some("One"));
+    assert_eq!(tracks[0].artist.as_deref(), Some("Al"));
+    assert_eq!(tracks[1].title.as_deref(), Some("Two"));
+    assert_eq!(tracks[1].start_offset_ms, Some(2_000));
+    assert_eq!(tracks[0].duration_ms, Some(2_000));
+}
