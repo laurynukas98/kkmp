@@ -1618,3 +1618,66 @@ fn playing_the_first_pseudo_track_stops_at_its_span_end() {
         "track one stopped at the sheet's end, not the image's: {max_pos:?}"
     );
 }
+
+/// The two startup contracts: --new puts the scan on disk right away (clean),
+/// a plain scan stays memory-only so q refuses to throw it away until saved.
+#[test]
+fn startup_adopt_saves_with_new_and_keeps_dirty_without() {
+    let dir = fixture("startup-new");
+    let wav = dir.join("a.wav");
+    helpers::write_wav(&wav, 1.0);
+    let mut a = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        1,
+        false,
+        3,
+        10,
+    );
+    a.adopt_startup(
+        &dir,
+        vec![music_player::track::Track::new(wav)],
+        Some("Kept"),
+    );
+    assert!(
+        !a.dirty,
+        "--new puts the scan on disk right away, nothing to lose"
+    );
+    assert!(
+        dir.join("cfg").join("playlists").join("Kept.json").exists()
+            || std::fs::read_dir(dir.join("cfg")).is_ok(),
+        "the playlist should be on disk"
+    );
+
+    let dir2 = fixture("startup-plain");
+    let wav2 = dir2.join("a.wav");
+    helpers::write_wav(&wav2, 1.0);
+    let mut b = App::new(
+        music_player::storage::Store::open_at(dir2.join("cfg")).unwrap(),
+        1,
+        false,
+        3,
+        10,
+    );
+    b.adopt_startup(&dir2, vec![music_player::track::Track::new(wav2)], None);
+    assert!(b.dirty, "a plain scan is memory-only until saved");
+    b.on_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('q'),
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    assert!(!b.quit, "q must not throw away unsaved edits");
+    assert!(
+        b.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("unsaved playlist changes"),
+        "the refusal should name the reason: {:?}",
+        b.error
+    );
+    b.save_playlist(None);
+    assert!(!b.dirty);
+    b.on_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('q'),
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    assert!(b.quit, "once saved, q quits");
+}

@@ -134,7 +134,10 @@ def main():
     pid, fd = pty.fork()
     if pid == 0:
         os.environ["TERM"] = "xterm-256color"
-        os.execvp(binary, [binary, folder, "--config", config, "--new", "PTY Test",
+        # No --new here on purpose: a plain scan stays memory-only, which is
+        # the state the unsaved-changes guard (frame 7) is about. The --new
+        # contract (saved at startup) has its own app-level test.
+        os.execvp(binary, [binary, folder, "--config", config,
                            "--volume", "15", "--start-paused", "--seed", "5"])
 
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
@@ -219,8 +222,8 @@ def main():
     print("\n".join(scr.lines()[-4:]))
     expect("unknown command is named back at the user", "unknown command :badcmd", scr.text())
 
-    # `q` must refuse while the playlist is unsaved (the --new playlist always
-    # starts dirty) and tell the user what to do instead.
+    # `q` must refuse while the playlist has memory-only edits (a plain scan
+    # starts dirty; --new saves at startup) and tell the user what to do.
     send(["q"])
     drain(0.9)
     print("\n=== FRAME 7: q refuses to quit over unsaved changes ===")
