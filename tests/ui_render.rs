@@ -380,3 +380,36 @@ fn columns_default_to_the_classic_four_and_can_be_added() {
     assert!(!s.contains("ALBUM"), "hiding a column removes its header");
     assert!(s.contains("TITLE"), "the rest survive");
 }
+
+const BLOCKS: &str = "▁▂▃▄▅▆▇█";
+
+#[test]
+fn the_header_equalizer_shows_only_in_clear_space_while_playing() {
+    let mut a = populated("viz");
+    a.audio.set_playing_index(0);
+
+    // Wide terminal: the middle of the top line is clear, so the wave shows.
+    let s = render(&mut a, 100, 24);
+    let top = s.dump().lines().next().unwrap().to_string();
+    assert!(
+        top.chars().any(|c| BLOCKS.contains(c)),
+        "playing should animate the header:\n{top}"
+    );
+
+    // Narrow: the tab titles own the middle, so the wave disappears.
+    let s = render(&mut a, 40, 24);
+    let top = s.dump().lines().next().unwrap().to_string();
+    assert!(
+        !top.chars().any(|c| BLOCKS.contains(c)),
+        "overlap with text means vanish: {top}"
+    );
+
+    // Paused: nothing is playing, nothing reacts.
+    a.audio.pause();
+    let s = render(&mut a, 100, 24);
+    let top = s.dump().lines().next().unwrap().to_string();
+    assert!(
+        !top.chars().any(|c| BLOCKS.contains(c)),
+        "paused means no animation: {top}"
+    );
+}

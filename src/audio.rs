@@ -10,6 +10,15 @@ use rodio::{OutputStream, Sink};
 /// Sentinel for "no track selected".
 pub const NONE: usize = usize::MAX;
 
+/// Spectrum bands behind the header equalizer, low to high.
+pub const VIZ_BANDS: usize = 8;
+
+/// Centre frequency of each band in Hz.
+const VIZ_FREQS: [f32; VIZ_BANDS] = [80.0, 160.0, 320.0, 640.0, 1250.0, 2500.0, 5000.0, 10000.0];
+
+/// Resonator damping: closer to 1 means a narrower, more selective band.
+const DAMPING: f32 = 0.985;
+
 /// Commands from the UI thread to the audio worker.
 #[derive(Debug, Clone)]
 pub enum Cmd {
@@ -50,6 +59,158 @@ struct Shared {
     audio_dead: AtomicBool,
     volume_permille: AtomicU64,
     audio_error: Mutex<Option<String>>,
+    /// Latest spectrum for the header equalizer, published by the playback
+    /// thread and read once per UI frame. An Arc so the sample tap on the
+    /// playback thread can hold a handle.
+    viz: Arc<Mutex<VizShared>>,
+}
+
+/// The published spectrum plus when it was last refreshed, so the UI can
+/// tell "quiet" from "stale".
+#[derive(Debug)]
+struct VizShared {
+    bands: [f32; VIZ_BANDS],
+    at: Instant,
+}
+
+impl Default for VizShared {
+    fn default() -> Self {
+        Self {
+            bands: [0.0; VIZ_BANDS],
+            at: Instant::now(),
+        }
+    }
+}
+
+/// One band: a damped two-pole resonator peaked at a centre frequency, with
+/// an envelope that follows how loud that band is right now.
+#[derive(Debug, Clone, Copy)]
+struct Band {
+    freq: f32,
+    coef: f32,
+    r2: f32,
+    q1: f32,
+    q2: f32,
+    env: f32,
+}
+
+impl Band {
+    fn new(freq: f32) -> Self {
+        Self {
+            freq,
+            coef: 0.0,
+            r2: DAMPING * DAMPING,
+            q1: 0.0,
+            q2: 0.0,
+            env: 0.0,
+        }
+    }
+
+    fn tune(&mut self, rate: u32) {
+        let theta = 2.0 * std::f32::consts::PI * self.freq / rate as f32;
+        self.coef = 2.0 * DAMPING * theta.cos();
+    }
+
+    fn reset(&mut self) {
+        self.q1 = 0.0;
+        self.q2 = 0.0;
+        self.env = 0.0;
+    }
+}
+
+/// Samples between two publishes to the UI (~6 ms at 44.1 kHz).
+const VIZ_PUBLISH: usize = 256;
+
+/// Taps the samples that actually reach the device and turns them into band
+/// levels. Lives on the playback thread; publishes into the shared state the
+/// UI reads once per frame.
+#[derive(Debug)]
+struct VizTap {
+    bands: [Band; VIZ_BANDS],
+    /// 0 until the first sample reveals the real rate, so tuning happens.
+    rate: u32,
+    since: usize,
+    out: Arc<Mutex<VizShared>>,
+}
+
+impl VizTap {
+    fn new(out: Arc<Mutex<VizShared>>) -> Self {
+        Self {
+            bands: std::array::from_fn(|i| Band::new(VIZ_FREQS[i])),
+            rate: 0,
+            since: VIZ_PUBLISH,
+            out,
+        }
+    }
+
+    fn push(&mut self, x: f32, rate: u32) {
+        if rate != self.rate {
+            self.rate = rate;
+            for b in self.bands.iter_mut() {
+                b.tune(rate);
+            }
+        }
+        for b in self.bands.iter_mut() {
+            let y = x + b.coef * b.q1 - b.r2 * b.q2;
+            b.q2 = b.q1;
+            b.q1 = y;
+            // Envelope follower: instant attack, ~125 ms release.
+            b.env = (b.env * (-8.0 / rate as f32).exp()).max(y.abs());
+        }
+        self.since += 1;
+        if self.since >= VIZ_PUBLISH {
+            self.since = 0;
+            let bands = self.bands.map(|b| (b.env.sqrt() * 0.55).clamp(0.0, 1.0));
+            if let Ok(mut g) = self.out.lock() {
+                g.bands = bands;
+                g.at = Instant::now();
+            }
+        }
+    }
+
+    /// A seek or a new track starts the envelopes from silence.
+    fn reset(&mut self) {
+        for b in self.bands.iter_mut() {
+            b.reset();
+        }
+        self.since = VIZ_PUBLISH;
+    }
+}
+
+/// Forwards everything to the inner source while feeding every sample to the
+/// equalizer tap, so the header animation reacts to what actually plays.
+struct VizSource<S: rodio::source::Source<Item = f32>> {
+    inner: S,
+    tap: VizTap,
+}
+
+impl<S: rodio::source::Source<Item = f32>> Iterator for VizSource<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        let x = self.inner.next()?;
+        self.tap.push(x, self.inner.sample_rate());
+        Some(x)
+    }
+}
+
+impl<S: rodio::source::Source<Item = f32>> rodio::source::Source for VizSource<S> {
+    fn current_frame_len(&self) -> Option<usize> {
+        self.inner.current_frame_len()
+    }
+    fn channels(&self) -> u16 {
+        self.inner.channels()
+    }
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.tap.reset();
+        self.inner.try_seek(pos)
+    }
 }
 
 /// What the worker owes the current track.
@@ -378,6 +539,13 @@ impl Audio {
         self.shared.playing.store(NONE, Ordering::SeqCst);
     }
 
+    /// Latest spectrum bands from the playback thread, or None when the
+    /// device has been quiet for a while: nothing to animate from.
+    pub fn levels(&self) -> Option<[f32; VIZ_BANDS]> {
+        let v = self.shared.viz.lock().ok()?;
+        (v.at.elapsed() < Duration::from_millis(400)).then_some(v.bands)
+    }
+
     pub fn audio_error(&self) -> Option<String> {
         self.shared.audio_error.lock().unwrap().clone()
     }
@@ -489,7 +657,10 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
                 match open_decoder(&path, entry.as_deref()) {
                     Some(dec) => {
                         current = Some((path, entry));
-                        sink.append(dec);
+                        sink.append(VizSource {
+                            inner: dec,
+                            tap: VizTap::new(shared.viz.clone()),
+                        });
                         // A paused load (restored session) never unpauses: the
                         // step-4 sync below keeps the sink paused, so not one
                         // sample reaches the device before the first resume.
@@ -741,5 +912,35 @@ mod tests {
             "the flag must be set when the command is collected"
         );
         assert!(matches!(phase, Phase::Load(_)));
+    }
+}
+
+#[cfg(test)]
+mod viz_tests {
+    use super::*;
+
+    #[test]
+    fn a_sine_light_its_own_band() {
+        let rate = 16_000u32;
+        let mut tap = VizTap::new(Arc::new(Mutex::new(VizShared::default())));
+        // 640 Hz is band 3's centre frequency.
+        for n in 0..8_000 {
+            let x = (2.0 * std::f32::consts::PI * 640.0 * n as f32 / rate as f32).sin();
+            tap.push(x, rate);
+        }
+        let bands = tap.bands.map(|b| b.env);
+        assert!(
+            bands[3] > bands[0] && bands[3] > bands[7] && bands[3] > 0.5,
+            "640 Hz should light band 3, got {bands:?}"
+        );
+    }
+
+    #[test]
+    fn silence_leaves_every_band_flat() {
+        let mut tap = VizTap::new(Arc::new(Mutex::new(VizShared::default())));
+        for _ in 0..4_000 {
+            tap.push(0.0, 16_000);
+        }
+        assert!(tap.bands.iter().all(|b| b.env < 0.001));
     }
 }

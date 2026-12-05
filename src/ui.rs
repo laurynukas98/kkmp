@@ -7,6 +7,7 @@ use ratatui::widgets::{
 use ratatui::Frame;
 
 use crate::app::{fmt_time, fmt_time_opt, App, Col, Cols, Focus, Menu, MenuKind, Mode, Tab};
+use crate::audio::VIZ_BANDS;
 use crate::playlist::{Playlist, RepeatMode};
 
 const PLAY: char = '\u{25b6}';
@@ -79,6 +80,7 @@ impl HitMap {
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     app.screen = area;
+    update_viz(app);
     let mut hits = HitMap::default();
     let now_h = if app.audio.playing_index().is_some() {
         4
@@ -96,6 +98,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         .split(area);
 
     draw_tabs(f, app, chunks[0], &mut hits);
+    draw_viz(f, app, area);
     draw_now_playing(f, app, chunks[1], &mut hits);
 
     match app.tab {
@@ -878,6 +881,66 @@ enum HitRow {
 /// spend their first inner row on the header; lists do not.
 /// The header row is the first inner line of a bordered table: right-click
 /// there to open the column menu.
+/// Block glyphs for the header equalizer, quiet to loud.
+const VIZ_GLYPHS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "", "█"];
+
+/// Refresh the header equalizer's levels: instant attack, gentle release.
+/// With no audio device there is no sound to react to, so a synthetic wave
+/// keeps the animation alive (and the demo gif moving).
+fn update_viz(app: &mut App) {
+    let playing = app.audio.playing_index().is_some() && !app.audio.is_paused();
+    if !playing {
+        app.viz = [0.0; VIZ_BANDS];
+        return;
+    }
+    let raw: [f32; VIZ_BANDS] = if app.audio.simulated {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f32())
+            .unwrap_or(0.0);
+        let mut a = [0.0; VIZ_BANDS];
+        for (i, s) in a.iter_mut().enumerate() {
+            let f = 1.3 + i as f32 * 0.7;
+            *s = (0.35 + 0.3 * (t * f).sin() + 0.25 * (t * f * 2.7 + i as f32).sin()).max(0.0);
+        }
+        a
+    } else {
+        app.audio.levels().unwrap_or([0.0; VIZ_BANDS])
+    };
+    for (v, r) in app.viz.iter_mut().zip(raw) {
+        *v = r.max(*v * 0.8);
+    }
+}
+
+/// The header equalizer: a row of block glyphs centred on the top line while
+/// something plays. It only appears in clear space - if text owns any of
+/// those cells, the wave disappears entirely.
+fn draw_viz(f: &mut Frame, app: &App, area: Rect) {
+    if app.audio.playing_index().is_none() || app.audio.is_paused() {
+        return;
+    }
+    let w = (VIZ_BANDS + 2) as u16;
+    let width = area.width;
+    if width < w + 2 {
+        return;
+    }
+    let x0 = (width - w) / 2;
+    let buf = f.buffer_mut();
+    for x in x0..x0 + w {
+        if buf.cell((x, 0)).is_some_and(|c| c.symbol() != " ") {
+            // Tab titles or the shuffle / repeat / vol indicators live here:
+            // stay out of their way.
+            return;
+        }
+    }
+    for (i, v) in app.viz.iter().enumerate() {
+        let glyph = VIZ_GLYPHS[(v.clamp(0.0, 1.0) * 7.99) as usize];
+        if let Some(cell) = buf.cell_mut((x0 + i as u16, 0)) {
+            cell.set_symbol(glyph).set_fg(Color::Green);
+        }
+    }
+}
+
 fn push_header_hit(area: Rect, hits: &mut HitMap) {
     let inner = Block::default().borders(Borders::ALL).inner(area);
     hits.push(

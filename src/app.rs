@@ -7,7 +7,7 @@ use ratatui::widgets::ListState;
 use serde::{Deserialize, Serialize};
 
 use crate::archive;
-use crate::audio::{Audio, Event};
+use crate::audio::{Audio, Event, VIZ_BANDS};
 use crate::cover::Cover;
 use crate::playlist::{Playlist, RepeatMode};
 use crate::queue::{Queue, Step};
@@ -205,6 +205,9 @@ pub struct App {
     /// What the pointer is over in the current layout; ui::draw re-derives it
     /// from `mouse_pos` every frame so scrolling cannot leave it stale.
     pub hover: Option<Hit>,
+    /// Smoothed spectrum levels for the header equalizer, refreshed every
+    /// frame in ui::draw.
+    pub viz: [f32; VIZ_BANDS],
     /// Left button held down, for seek drags.
     mouse_held: bool,
     /// The previous click, so a second one nearby counts as a double-click.
@@ -287,6 +290,7 @@ impl App {
             hits: HitMap::default(),
             mouse_pos: None,
             hover: None,
+            viz: [0.0; VIZ_BANDS],
             mouse_held: false,
             last_click: None,
             double_click_window: Duration::from_millis(400),
