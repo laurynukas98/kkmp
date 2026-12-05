@@ -243,7 +243,7 @@ pub fn probe_all(tracks: &mut [Track]) -> usize {
     n
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ProbeInfo {
     pub duration: Option<Duration>,
     pub title: Option<String>,

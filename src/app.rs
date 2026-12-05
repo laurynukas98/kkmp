@@ -652,7 +652,22 @@ impl App {
         // Workers read a snapshot of the tracks; indices address it - and, as
         // long as nothing is removed mid-pass, the live playlist.
         let tracks = Arc::new(self.visible().tracks.clone());
-        let pending = Arc::new(Mutex::new((0..total).rev().collect::<Vec<usize>>()));
+        // Cue-sheet pseudo-tracks of one image share an entry: probing the
+        // image once serves them all, instead of decompressing it per track.
+        let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut seen: std::collections::HashMap<(&Path, &Option<String>), usize> =
+            std::collections::HashMap::new();
+        for i in 0..total {
+            let key: (&Path, &Option<String>) = (tracks[i].path.as_path(), &tracks[i].entry);
+            match seen.get(&key) {
+                Some(&g) => groups[g].1.push(i),
+                None => {
+                    seen.insert(key, groups.len());
+                    groups.push((i, vec![i]));
+                }
+            }
+        }
+        let pending = Arc::new(Mutex::new(groups.into_iter().rev().collect::<Vec<_>>()));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let workers = std::thread::available_parallelism()
@@ -668,13 +683,16 @@ impl App {
                     break;
                 }
                 let next = pending.lock().unwrap().pop();
-                let Some(i) = next else { break };
-                let msg = match scanner::probe_track(&tracks[i]) {
-                    Some(info) => ProbeMsg::Hit(i, info),
-                    None => ProbeMsg::Miss,
-                };
-                if tx.send(msg).is_err() {
-                    break;
+                let Some((rep, members)) = next else { break };
+                let info = scanner::probe_track(&tracks[rep]);
+                for j in members {
+                    let msg = match &info {
+                        Some(info) => ProbeMsg::Hit(j, info.clone()),
+                        None => ProbeMsg::Miss,
+                    };
+                    if tx.send(msg).is_err() {
+                        return;
+                    }
                 }
             });
         }
