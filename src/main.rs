@@ -58,6 +58,17 @@ fn run(opts: Options) -> Result<()> {
     }
     app.set_volume(opts.volume);
 
+    // Without explicit --load/folder arguments, pick up the last session:
+    // same playlist, same track, same position. CLI arguments always win.
+    let mut resumed = false;
+    if opts.load.is_none() && opts.source.is_none() {
+        let path = music_player::session::path_for(app.store.dir());
+        if let Some(s) = music_player::session::load(&path) {
+            app.restore_session(&s);
+            resumed = !app.playlist.is_empty();
+        }
+    }
+
     if let Some(name) = &opts.load {
         app.open_playlist(name);
     }
@@ -72,7 +83,10 @@ fn run(opts: Options) -> Result<()> {
     if opts.shuffle {
         app.set_shuffle(true);
     }
-    if !opts.start_paused && !app.playlist.is_empty() {
+    if resumed && !opts.start_paused {
+        // restore_session already picked the track, the position and the
+        // play/pause state - nothing else to do.
+    } else if !opts.start_paused && !app.playlist.is_empty() {
         app.play_selected();
     } else if opts.start_paused {
         app.pause();

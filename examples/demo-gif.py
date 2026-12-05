@@ -42,6 +42,9 @@ FONT_CANDIDATES = [
     "/usr/share/fonts/google-noto-vf/NotoSansMono[wght].ttf",
     "/usr/share/fonts/dejavu-sans-fonts/DejaVuSansMono.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    # FreeMono is the fallback on hosts without the ones above, and it is
+    # one of the few monospace faces that carries the pause glyph too.
+    "/usr/share/fonts/truetype/freefont/FreeMono.ttf",
 ]
 # pyte style name -> RGB. pyte lowercases SGR names ("green", "brightblack");
 # catppuccin-mocha-ish values, matching the terminal the GIFs were authored in.
@@ -223,6 +226,11 @@ def main():
         rec.send(["3"], hold=0.8)   # Now Playing
         rec.send(["?"], hold=2.0)   # key overlay
         rec.send(["?"], hold=0.6)   # dismiss
+        rec.send(["2"], hold=0.8)   # Tracks again
+        rec.send(["j"], hold=0.4)   # pick another track
+        rec.send(["m"], hold=1.4)   # track context menu (remove / add to)
+        rec.send(["j"], hold=1.0)   # highlight "Add to playlist  >"
+        rec.send(["\x1b"], hold=0.8)  # Esc closes it
     finally:
         rec.close()
 

@@ -120,6 +120,10 @@ pub fn probe_all(tracks: &mut [Track]) -> usize {
                 t.album = info.album;
                 touched = true;
             }
+            if t.year.is_none() && info.year.is_some() {
+                t.year = info.year;
+                touched = true;
+            }
             if t.sample_rate.is_none() && info.sample_rate.is_some() {
                 t.sample_rate = info.sample_rate;
                 touched = true;
@@ -138,6 +142,7 @@ pub struct ProbeInfo {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
+    pub year: Option<String>,
     pub sample_rate: Option<u32>,
 }
 
@@ -200,7 +205,7 @@ where
 
     // Tags in front of the container (ID3v2 on an MP3) are read while probing,
     // so both places must be checked.
-    let mut found = (None, None, None);
+    let mut found = (None, None, None, None);
     if let Some(mut md) = probed.metadata.get() {
         merge_tags(&mut found, collect_tags(&mut md));
     }
@@ -208,7 +213,7 @@ where
         let mut md = probed.format.metadata();
         merge_tags(&mut found, collect_tags(&mut md));
     }
-    let (title, artist, album) = found;
+    let (title, artist, album, year) = found;
 
     // Some containers (notably MP3 without a VBR header) report no frame count,
     // so decode-count as a fallback.
@@ -224,6 +229,7 @@ where
         title,
         artist,
         album,
+        year,
     })
 }
 
@@ -259,28 +265,47 @@ fn decode_duration(
 }
 
 fn merge_tags(
-    into: &mut (Option<String>, Option<String>, Option<String>),
-    from: (Option<String>, Option<String>, Option<String>),
+    into: &mut (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ),
+    from: (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ),
 ) {
-    let (a, b, c) = into;
-    let (x, y, z) = from;
-    if a.is_none() && x.is_some() {
-        *a = x;
+    let (a, b, c, d) = into;
+    let (w, x, y, z) = from;
+    if a.is_none() && w.is_some() {
+        *a = w;
     }
-    if b.is_none() && y.is_some() {
-        *b = y;
+    if b.is_none() && x.is_some() {
+        *b = x;
     }
-    if c.is_none() && z.is_some() {
-        *c = z;
+    if c.is_none() && y.is_some() {
+        *c = y;
+    }
+    if d.is_none() && z.is_some() {
+        *d = z;
     }
 }
 
 fn collect_tags(
     meta: &mut symphonia::core::meta::Metadata<'_>,
-) -> (Option<String>, Option<String>, Option<String>) {
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
     let mut title = None;
     let mut artist = None;
     let mut album = None;
+    let mut year = None;
     if let Some(rev) = meta.skip_to_latest() {
         for tag in rev.tags() {
             let value = match &tag.value {
@@ -304,11 +329,13 @@ fn collect_tags(
                     }
                 }
                 Some(StandardTagKey::Album) if album.is_none() => album = Some(value),
+                // symphonia has no Year key; ID3's TYER/TDAT land on Date.
+                Some(StandardTagKey::Date) if year.is_none() => year = Some(value),
                 _ => {}
             }
         }
     }
-    (title, artist, album)
+    (title, artist, album, year)
 }
 
 /// Expand `~` and make the path absolute without resolving symlinks.

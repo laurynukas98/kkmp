@@ -10,9 +10,10 @@ repeat it — all inside your terminal. One Rust binary, no server, no browser.
 
 **Features:** three tabs (Playlists / Tracks / Now Playing) · playlists saved
 as plain JSON · recursive folder scan with tags and durations · filtering ·
-playlist editing (reorder, remove, rename, add-to) · shuffle with a seed ·
+playlist editing (reorder, remove, rename, add-to, right-click context menu) · shuffle with a seed ·
 repeat off/all/one · volume & mute · clickable seek bar · cover-art backdrop ·
-mouse support · zip/rar archives play without extracting.
+mouse support · zip/rar archives play without extracting · resumes where you
+left off.
 
 **Formats:** whatever symphonia decodes — mp3, m4a/aac, flac, ogg, wav, and more.
 Broken files are reported and skipped, never fatal.
@@ -83,22 +84,36 @@ Press `?` in the app at any time for the full overlay.
 | --- | --- |
 | `space` / `c` | play / pause |
 | `n` / `.` · `p` / `,` | next / previous (restarts the track if >3s in) |
+| `s` | stop playback |
 | `left` / `right`, `b` / `f` | seek ∓ one step |
 | `t` | focus the seek bar (`a`/`d` nudge, `Home`/`End` jump, `Esc` back) |
 | `S` · `r` | shuffle on/off · cycle repeat off → all → one |
-| `+` / `-` · `m` | volume · mute |
+| `+` / `-` | volume |
+| `M` | mute |
+| `m` / right-click a track | track menu: remove it, or copy it into another playlist |
 | `v` | show / hide cover art |
 | `j`/`k`, arrows · `g`/`G` | move selection · top / bottom |
 | `1` `2` `3`, `tab` | switch tab |
 | `/text` | filter (`esc` clears) |
 | `u` / `d` · `x` | move / remove the selected track |
 | `enter` | open a playlist · play a track |
-| `q` | quit (asks first if you have unsaved edits) |
+| `q` / `esc` | quit (asks first only about a playlist that has no file yet) |
 | `ctrl-c` | quit immediately |
 
 The mouse works too: click to select, double-click to play or open,
 click/drag the progress bar to seek, click tabs and the header's shuffle /
-repeat, wheel scrolls.
+repeat, wheel scrolls, right-click a track for its context menu and
+right-click the table header for the column menu.
+
+### Columns
+
+The table shows `#`, `TITLE`, `ARTIST`, `LENGTH` by default. Right-clicking
+the header opens a menu with every column — a tick (`✓`) marks the ones that
+are on screen, a blank marks a hidden one — and toggling keeps the menu open
+so several columns can be set in one go: `FORMAT` (mp3 / flac / ogg / …),
+`YEAR`, `ALBUM` next to the classic four. The choice is stored in the session
+file, so it survives a restart; sessions written by older kkmp fall back to
+the default four.
 
 ## Commands
 
@@ -119,24 +134,24 @@ Press `:` to open the command line (`:help` lists everything). The common ones:
 
 ## How the tabs work
 
-- **Playlists** — your saved playlists. `enter` opens one.
+- **Playlists** — your saved playlists.
 - **Tracks** — the playlist you're working on: filter, reorder, remove, add.
   `enter` plays a track and adopts that playlist for playback.
 - **Now Playing** — always the playlist that is actually playing, no matter
   what the Tracks tab is showing.
 
+Both track tables share the column set from the header menu, and the flexible
+columns (title, artist, album) widen to fill the space when one is hidden.
+
 Playlists live in `~/.config/kkmp/playlists/*.json` — plain, editable JSON.
+
+**Autosave** — once a playlist exists on disk, every edit persists right away:
+removing, moving, sorting, clearing and copying tracks into it all write the
+file immediately, and the in-memory list (and Now Playing) always matches it.
+The unsaved marker only remains for a fresh scan that has no file yet — name
+it with `:save` / `w` / `--new` and it joins the autosaved world. There is no
+undo: an edit is permanent once made.
 Use `--config <dir>` for separate libraries.
-
-## No sound?
-
-kkmp never crashes without an audio device — it says so on screen and simulates
-the transport so you can still use the interface. If you expected sound:
-
-1. `aplay -l` — does the system see a card?
-2. Try another player (`aplay /usr/share/sounds/freedesktop/stereo/complete.oga`).
-3. `m` mutes — press it again to unmute.
-4. `KKMP_NO_AUDIO=1` forces silent mode on purpose; unset it for real playback.
 
 ## Development
 
@@ -147,18 +162,6 @@ the transport so you can still use the interface. If you expected sound:
 ```
 
 CI runs exactly these scripts, so a green local run means a green CI run.
-
-## Extras
-
-**Archives** — point kkmp at a folder with `.zip` or `.rar` files and their
-audio entries show up as ordinary tracks, read in place with nothing extracted
-to disk. (RAR entries are decompressed into memory one at a time — the format
-has no random access.)
-
-**Cover art** — embedded art (ID3, FLAC pictures, vorbis comments) or a
-`cover.jpg` next to the track is painted as a dimmed backdrop behind the track
-list, using colored block characters so it works in any terminal. `v` toggles
-it.
 
 ## License
 

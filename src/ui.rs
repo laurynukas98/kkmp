@@ -2,12 +2,12 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, Clear, Gauge, List, ListItem, ListState, Paragraph, Row, Table, Tabs,
-    Wrap,
+    Block, Borders, Cell, Clear, Gauge, List, ListItem, ListState, Paragraph, Row, Table, Wrap,
 };
 use ratatui::Frame;
 
-use crate::app::{fmt_time, fmt_time_opt, App, Focus, Mode, Tab};
+use crate::app::{fmt_time, fmt_time_opt, App, Col, Cols, Focus, Menu, MenuKind, Mode, Tab};
+use crate::audio::VIZ_BANDS;
 use crate::playlist::{Playlist, RepeatMode};
 
 const PLAY: char = '\u{25b6}';
@@ -32,6 +32,14 @@ pub enum Hit {
     PlaylistRow(usize),
     TrackRow(usize),
     NowRow(usize),
+    /// The column header row of a track table: right-click opens the
+    /// show / hide columns menu.
+    Header,
+    /// The track context menu popup itself: swallows clicks so they never
+    /// reach the rows underneath.
+    MenuBody,
+    /// One entry of the open context menu (index into its entry list).
+    MenuEntry(usize),
 }
 
 /// Screen rectangles of every clickable thing, rebuilt each frame.
@@ -72,6 +80,7 @@ impl HitMap {
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     app.screen = area;
+    update_viz(app);
     let mut hits = HitMap::default();
     let now_h = if app.audio.playing_index().is_some() {
         4
@@ -89,12 +98,17 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         .split(area);
 
     draw_tabs(f, app, chunks[0], &mut hits);
+    draw_viz(f, app, area);
     draw_now_playing(f, app, chunks[1], &mut hits);
 
     match app.tab {
         Tab::Playlists => draw_playlists(f, app, chunks[2], &mut hits),
         Tab::Tracks => draw_tracks(f, app, chunks[2], &mut hits),
         Tab::NowPlaying => draw_now_list(f, app, chunks[2], &mut hits),
+    }
+    // The context menu floats over everything but the help overlay.
+    if let Some(menu) = app.menu.clone() {
+        draw_context_menu(f, app, &menu, area, &mut hits);
     }
     draw_footer(f, app, chunks[3]);
     // Hover always describes what is under the pointer *now*, so scrolling or
@@ -145,37 +159,56 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
         (area, Rect::default())
     };
 
-    // Hit rects for the tab titles: the Tabs widget lays them out left to
-    // right separated by the one-column divider, so the offsets are plain
-    // cumulative title widths.
+    // Hit rects for the tab titles: laid out left to right separated by the
+    // one-column divider, so the offsets are plain cumulative title widths.
+    // Computed before painting, because the hover underline is decided while
+    // building the spans below - the generic hover re-derivation at the end
+    // of draw() would lag a frame.
+    let mut tab_rects: Vec<Rect> = Vec::new();
     if left.width > 0 {
         let mut x = left.x;
         for t in Tab::ALL {
             let w = t.title().chars().count() as u16;
-            hits.push(
-                Rect {
-                    x,
-                    y: area.y,
-                    width: w,
-                    height: 1,
-                },
-                Hit::Tab(t),
-            );
+            tab_rects.push(Rect {
+                x,
+                y: area.y,
+                width: w,
+                height: 1,
+            });
+            hits.push(tab_rects.last().copied().unwrap(), Hit::Tab(t));
             x += w + 1;
         }
     }
+    let hovered_tab = app.mouse_pos.and_then(|(x, y)| {
+        tab_rects
+            .iter()
+            .position(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
+            .map(|i| Tab::ALL[i])
+    });
 
-    let tabs = Tabs::new(Tab::ALL.iter().map(|t| t.title()))
-        .select(sel)
-        .style(Style::default().fg(Color::DarkGray))
-        .highlight_style(
+    // Hand-built instead of the Tabs widget: Tabs has no per-tab style, and
+    // the hover underline has to land on a single title. The one-column
+    // divider between titles is a plain space, so its style never shows.
+    let mut spans: Vec<Span> = Vec::new();
+    for (i, t) in Tab::ALL.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw(" "));
+        }
+        let mut style = if i == sel {
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-        .divider(" ");
-    f.render_widget(tabs, left);
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        // Same hover cue as every other clickable: a plain underline.
+        if hovered_tab == Some(*t) {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        spans.push(Span::styled(t.title().to_string(), style));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), left);
 
     if right.width > 0 {
         // Right-aligned: the text ends at the rect's right edge, so its start
@@ -547,7 +580,10 @@ fn draw_playlists(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap) {
     // The same selection band as the two table sections: the dark strip, not
     // a brighter grey, so moving around feels identical in all three lists.
     let list = List::new(items).highlight_style(Style::default().bg(strip()));
-    let mut st = ListState::default();
+    // The offset survives between frames: ratatui scrolls a list only as
+    // far as the selection needs, so a click on an already-visible row
+    // leaves the view exactly where the user put it.
+    let mut st = ListState::default().with_offset(app.playlist_offset);
     st.select(app.playlists_state.selected());
     f.render_stateful_widget(
         list.block(Block::default().borders(Borders::ALL).title(title)),
@@ -557,6 +593,7 @@ fn draw_playlists(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap) {
     if let Some(i) = st.selected() {
         app.playlists_state.select(Some(i));
     }
+    app.playlist_offset = st.offset();
     push_list_rows(area, st.offset(), count, hits, HitRow::Playlist);
 }
 
@@ -635,9 +672,10 @@ fn draw_tracks(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap) {
             },
         },
     );
-    let table = track_table(rows, title, backdrop);
+    let table = track_table(rows, title, backdrop, &app.cols);
 
-    let mut st = ratatui::widgets::TableState::default();
+    // Same offset-for-life rule as the other two lists: see draw_playlists.
+    let mut st = ratatui::widgets::TableState::default().with_offset(app.track_offset);
     st.select(app.track_state.selected());
     f.render_stateful_widget(table, area, &mut st);
     if let Some(i) = st.selected() {
@@ -645,6 +683,7 @@ fn draw_tracks(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap) {
     }
     app.track_offset = st.offset();
     push_list_rows(area, st.offset(), app.rows.len(), hits, HitRow::Track);
+    push_header_hit(area, hits);
 }
 
 /// How much of the cover's brightness survives as the list background.
@@ -815,15 +854,18 @@ fn draw_now_list(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap) {
             },
         },
     );
-    let table = track_table(rows, title, backdrop);
+    let table = track_table(rows, title, backdrop, &app.cols);
 
-    let mut st = ratatui::widgets::TableState::default();
+    // Same offset-for-life rule as the other two lists: see draw_playlists.
+    let mut st = ratatui::widgets::TableState::default().with_offset(app.now_offset);
     st.select(app.now_state.selected());
     f.render_stateful_widget(table, area, &mut st);
     if let Some(i) = st.selected() {
         app.now_state.select(Some(i));
     }
+    app.now_offset = st.offset();
     push_list_rows(area, st.offset(), app.playlist.len(), hits, HitRow::Now);
+    push_header_hit(area, hits);
 }
 
 /// Which list a row rectangle belongs to.
@@ -837,6 +879,81 @@ enum HitRow {
 /// Record one hit rect per *visible* row of a bordered list or table, so a
 /// click maps to the row index under the pointer even while scrolled. Tables
 /// spend their first inner row on the header; lists do not.
+/// The header row is the first inner line of a bordered table: right-click
+/// there to open the column menu.
+/// Block glyphs for the header equalizer, quiet to loud.
+const VIZ_GLYPHS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "", "█"];
+
+/// Refresh the header equalizer's levels: instant attack, gentle release.
+/// With no audio device there is no sound to react to, so a synthetic wave
+/// keeps the animation alive (and the demo gif moving).
+fn update_viz(app: &mut App) {
+    let playing = app.audio.playing_index().is_some() && !app.audio.is_paused();
+    if !playing {
+        app.viz = [0.0; VIZ_BANDS];
+        return;
+    }
+    let raw: [f32; VIZ_BANDS] = if app.audio.simulated {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f32())
+            .unwrap_or(0.0);
+        let mut a = [0.0; VIZ_BANDS];
+        for (i, s) in a.iter_mut().enumerate() {
+            let f = 1.3 + i as f32 * 0.7;
+            *s = (0.35 + 0.3 * (t * f).sin() + 0.25 * (t * f * 2.7 + i as f32).sin()).max(0.0);
+        }
+        a
+    } else {
+        app.audio.levels().unwrap_or([0.0; VIZ_BANDS])
+    };
+    for (v, r) in app.viz.iter_mut().zip(raw) {
+        *v = r.max(*v * 0.8);
+    }
+}
+
+/// The header equalizer: a row of block glyphs centred on the top line while
+/// something plays. It only appears in clear space - if text owns any of
+/// those cells, the wave disappears entirely.
+fn draw_viz(f: &mut Frame, app: &App, area: Rect) {
+    if app.audio.playing_index().is_none() || app.audio.is_paused() {
+        return;
+    }
+    let w = (VIZ_BANDS + 2) as u16;
+    let width = area.width;
+    if width < w + 2 {
+        return;
+    }
+    let x0 = (width - w) / 2;
+    let buf = f.buffer_mut();
+    for x in x0..x0 + w {
+        if buf.cell((x, 0)).is_some_and(|c| c.symbol() != " ") {
+            // Tab titles or the shuffle / repeat / vol indicators live here:
+            // stay out of their way.
+            return;
+        }
+    }
+    for (i, v) in app.viz.iter().enumerate() {
+        let glyph = VIZ_GLYPHS[(v.clamp(0.0, 1.0) * 7.99) as usize];
+        if let Some(cell) = buf.cell_mut((x0 + i as u16, 0)) {
+            cell.set_symbol(glyph).set_fg(Color::White);
+        }
+    }
+}
+
+fn push_header_hit(area: Rect, hits: &mut HitMap) {
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    hits.push(
+        Rect {
+            x: inner.x,
+            y: inner.y,
+            width: inner.width,
+            height: 1,
+        },
+        Hit::Header,
+    );
+}
+
 fn push_list_rows(area: Rect, offset: usize, count: usize, hits: &mut HitMap, kind: HitRow) {
     let inner = Block::default().borders(Borders::ALL).inner(area);
     let first = if matches!(kind, HitRow::Playlist) {
@@ -935,48 +1052,65 @@ fn track_rows<'a>(app: &App, pl: &'a Playlist, idxs: &[usize], ctx: RowCtx) -> V
                 t.display_title()
             };
             let known = t.duration().is_some();
-            let cells: Vec<Cell> = vec![
-                Cell::from(Span::styled(marker.to_string(), base)),
-                Cell::from(Span::styled(format!("{}", idx + 1), base)),
-                Cell::from(Span::styled(name_col, base)),
-                Cell::from(Span::styled(t.display_artist(), {
-                    let mut s = Style::default().fg(if is_playing {
-                        Color::Green
-                    } else if is_sel {
-                        sel_fg
-                    } else {
-                        Color::DarkGray
-                    });
-                    if hov {
-                        s = s.add_modifier(Modifier::UNDERLINED);
-                    }
-                    s
-                })),
-                Cell::from(Span::styled(
-                    if known {
-                        fmt_time_opt(t.duration())
-                    } else {
-                        "?".to_string()
-                    },
-                    {
-                        let mut s = Style::default().fg(if known {
-                            if is_playing {
-                                Color::Green
-                            } else if is_sel {
-                                sel_fg
-                            } else {
-                                Color::Reset
-                            }
+            // Metadata columns (artist, format, year, album) share one style:
+            // dim unless the row is playing or selected, underlined on hover.
+            let meta = {
+                let mut s = Style::default().fg(if is_playing {
+                    Color::Green
+                } else if is_sel {
+                    sel_fg
+                } else {
+                    Color::DarkGray
+                });
+                if hov {
+                    s = s.add_modifier(Modifier::UNDERLINED);
+                }
+                s
+            };
+            let mut cells = vec![Cell::from(Span::styled(marker.to_string(), base))];
+            for &c in Col::ALL.iter() {
+                if !app.cols.visible(c) {
+                    continue;
+                }
+                cells.push(match c {
+                    Col::Num => Cell::from(Span::styled(format!("{}", idx + 1), base)),
+                    Col::Title => Cell::from(Span::styled(name_col.clone(), base)),
+                    Col::Artist => Cell::from(Span::styled(t.display_artist(), meta)),
+                    Col::Format => Cell::from(Span::styled(t.display_format(), meta)),
+                    Col::Year => Cell::from(Span::styled(
+                        t.year.clone().unwrap_or_else(|| "?".to_string()),
+                        meta,
+                    )),
+                    Col::Album => Cell::from(Span::styled(
+                        t.album.clone().unwrap_or_else(|| "?".to_string()),
+                        meta,
+                    )),
+                    Col::Length => Cell::from(Span::styled(
+                        if known {
+                            fmt_time_opt(t.duration())
                         } else {
-                            Color::DarkGray
-                        });
-                        if hov {
-                            s = s.add_modifier(Modifier::UNDERLINED);
-                        }
-                        s
-                    },
-                )),
-            ];
+                            "?".to_string()
+                        },
+                        {
+                            let mut s = Style::default().fg(if known {
+                                if is_playing {
+                                    Color::Green
+                                } else if is_sel {
+                                    sel_fg
+                                } else {
+                                    Color::Reset
+                                }
+                            } else {
+                                Color::DarkGray
+                            });
+                            if hov {
+                                s = s.add_modifier(Modifier::UNDERLINED);
+                            }
+                            s
+                        },
+                    )),
+                });
+            }
             Row::new(cells)
         })
         .collect()
@@ -999,20 +1133,42 @@ fn strip() -> Color {
     }
 }
 
-fn track_table(rows: Vec<Row>, title: String, backdrop: bool) -> Table {
+fn track_table<'a>(rows: Vec<Row<'a>>, title: String, backdrop: bool, cols: &Cols) -> Table<'a> {
     // No background band: over the backdrop it turned into a floating box.
-    let header = Row::new(vec!["", "#", "TITLE", "ARTIST", "LENGTH"]).style(
+    // Only the visible columns get a header cell and a width; the flexible
+    // ones (title, artist, album) split the slack between them, so hiding
+    // one lets the others widen instead of leaving a gap.
+    let spec: Vec<(&'static str, u16, Option<u16>)> = Col::ALL
+        .iter()
+        .filter(|c| cols.visible(**c))
+        .map(|c| match c {
+            Col::Num => ("#", 0, Some(4)),
+            Col::Title => ("TITLE", 42, None),
+            Col::Artist => ("ARTIST", 30, None),
+            Col::Length => ("LENGTH", 0, Some(8)),
+            Col::Format => ("FORMAT", 0, Some(6)),
+            Col::Year => ("YEAR", 0, Some(6)),
+            Col::Album => ("ALBUM", 20, None),
+        })
+        .collect();
+    let total_flex: u16 = spec.iter().map(|(_, f, _)| f).sum();
+    let mut header: Vec<Cell> = vec![Cell::from("")];
+    let mut widths: Vec<Constraint> = vec![Constraint::Length(2)];
+    for (label, flex, fixed) in &spec {
+        header.push(Cell::from(*label));
+        widths.push(match fixed {
+            Some(w) => Constraint::Length(*w),
+            None if total_flex > 0 => {
+                Constraint::Percentage((f32::from(*flex) * 100.0 / f32::from(total_flex)) as u16)
+            }
+            None => Constraint::Min(6),
+        });
+    }
+    let header = Row::new(header).style(
         Style::default()
             .fg(Color::DarkGray)
             .add_modifier(Modifier::BOLD),
     );
-    let widths = [
-        Constraint::Length(2),
-        Constraint::Length(4),
-        Constraint::Percentage(42),
-        Constraint::Percentage(30),
-        Constraint::Length(8),
-    ];
     Table::new(rows, widths)
         .header(header)
         .column_spacing(1)
@@ -1048,7 +1204,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         String::new()
     } else {
         format!(
-            " {} {} space next/prev . , shuffle S repeat r vol +/- tab :help quit q",
+            " {} {} space next/prev . , shuffle S repeat r vol +/- tab :help quit q/esc",
             PLAY, PAUSE
         )
     };
@@ -1112,6 +1268,132 @@ fn center_rect(w: u16, h: u16, area: Rect) -> Rect {
     Rect::new(x, y, w, h)
 }
 
+/// The floating track context menu: root (remove / add to) or the playlist
+/// picker submenu. Clamped to the screen, windowed when the list is longer
+/// than fits, with its entries registered as click targets.
+fn draw_context_menu(f: &mut Frame, app: &App, menu: &Menu, area: Rect, hits: &mut HitMap) {
+    let (entries, title) = match menu.kind {
+        MenuKind::Root => (
+            vec![
+                "Remove from playlist".to_string(),
+                "Add to playlist  ›".to_string(),
+            ],
+            " track ",
+        ),
+        MenuKind::AddTo => {
+            let mut names = app.add_to_candidates(menu.live);
+            if names.is_empty() {
+                names.push("(no other playlists)".to_string());
+            }
+            (names, " add to playlist ")
+        }
+        // A tick means the column is on the screen; a blank means it is
+        // hidden. Toggling keeps the menu open so the marks update in place.
+        MenuKind::Cols => (
+            Col::ALL
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{} {}",
+                        if app.cols.visible(*c) {
+                            "\u{2713}"
+                        } else {
+                            " "
+                        },
+                        c.label()
+                    )
+                })
+                .collect(),
+            " columns ",
+        ),
+    };
+
+    // Windowing: when the list is longer than the screen allows, keep the
+    // cursor visible by scrolling the window.
+    let max_rows = (area.height.saturating_sub(4)).clamp(1, 14) as usize;
+    let shown = entries.len().min(max_rows);
+    let start = if entries.len() > shown {
+        menu.sel
+            .saturating_sub(shown - 1)
+            .min(entries.len() - shown)
+    } else {
+        0
+    };
+
+    let text_w = entries[start..start + shown]
+        .iter()
+        .map(|e| e.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(title.trim().chars().count());
+    let w = ((text_w + 4) as u16)
+        .min(area.width.saturating_sub(1))
+        .max(8);
+    let h = (shown as u16 + 2).min(area.height);
+
+    // Anchor at the row, flipping above it when the popup would not fit
+    // below, then clamping inside the screen.
+    let mut x = menu.at.0;
+    let mut y = menu.at.1;
+    if x + w > area.width {
+        x = area.width.saturating_sub(w);
+    }
+    if y + h > area.height {
+        y = menu.at.1.saturating_sub(h + 1);
+    }
+    let popup = Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+
+    f.render_widget(Clear, popup);
+    // The body goes in first; entries are pushed after it, so they win the
+    // hit test (later entries take precedence).
+    hits.push(popup, Hit::MenuBody);
+
+    let sel_style = Style::default()
+        .fg(Color::Black)
+        .bg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let lines: Vec<Line> = entries[start..start + shown]
+        .iter()
+        .enumerate()
+        .map(|(row, e)| {
+            let style = if start + row == menu.sel {
+                sel_style
+            } else {
+                Style::default()
+            };
+            Line::from(Span::styled(format!(" {} ", e), style))
+        })
+        .collect();
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(title)
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        popup,
+    );
+
+    // Entry hit rects: the popup interior starts at (x+1, y+1), one row per
+    // entry, matching what was just drawn.
+    for (row, i) in (start..start + shown).enumerate() {
+        hits.push(
+            Rect {
+                x: popup.x + 1,
+                y: popup.y + 1 + row as u16,
+                width: w.saturating_sub(2),
+                height: 1,
+            },
+            Hit::MenuEntry(i),
+        );
+    }
+}
+
 fn draw_help(f: &mut Frame, area: Rect) {
     let lines = help_lines();
     let w = (area.width.saturating_sub(4)).min(96);
@@ -1137,6 +1419,7 @@ fn help_lines() -> Vec<Line<'static>> {
         ("space / c", "play or pause"),
         ("n / .", "next track"),
         ("p / ,", "previous track (restarts if >3s in)"),
+        ("s", "stop playback"),
         ("left / right, b / f", "seek -+10s"),
         (
             "t",
@@ -1144,9 +1427,14 @@ fn help_lines() -> Vec<Line<'static>> {
         ),
         ("S", "toggle shuffle"),
         ("r", "cycle repeat: off -> all -> one"),
-        ("+ / - / m", "volume, mute"),
+        ("+ / -", "volume"),
+        ("M", "mute"),
         ("v", "show or hide the cover art backdrop"),
         ("j / k or up / down", "move selection"),
+        (
+            "m / right-click",
+            "track menu: remove from playlist, or copy it into another one",
+        ),
         ("g / G", "jump to top / bottom"),
         ("1 2 3 or tab", "Playlists / Tracks / Now Playing"),
         (
@@ -1156,6 +1444,10 @@ fn help_lines() -> Vec<Line<'static>> {
         (
             "mouse, header",
             "click shuffle to toggle it, click repeat to cycle off -> all -> one",
+        ),
+        (
+            "right-click header",
+            "show / hide columns; a tick marks the shown ones",
         ),
         (
             "enter in Playlists",
@@ -1192,7 +1484,7 @@ fn help_lines() -> Vec<Line<'static>> {
         (":probe", "read durations and tags for tracks missing them"),
         (":paths on|off", "show file names instead of tags"),
         (":seed N", "shuffle seed"),
-        ("q", "quit (asks first if there are unsaved changes)"),
+        ("q / esc", "quit (asks first if there are unsaved changes)"),
         (":help | :quit [--force]", "help / exit"),
     ];
     rows.iter()
@@ -1221,10 +1513,7 @@ mod tests {
                 image::ImageFormat::Png,
             )
             .unwrap();
-        crate::cover::Cover {
-            mime: "image/png".into(),
-            data,
-        }
+        crate::cover::Cover::new("image/png".into(), data)
     }
 
     fn app_with_cover() -> App {
@@ -1419,7 +1708,8 @@ mod tests {
         assert_eq!(hit(50, 6), Some(Hit::TrackRow(1)));
         assert_eq!(hit(50, 7), None);
         assert_eq!(hit(0, 4), None, "the border is not clickable");
-        assert_eq!(hit(50, 4), None, "the table header is not clickable");
+        // The header row is a hit target: right-click opens the column menu.
+        assert_eq!(hit(50, 4), Some(Hit::Header));
     }
 
     #[test]
@@ -1452,6 +1742,44 @@ mod tests {
         app.mouse_pos = Some((50, 6));
         term.draw(|f| super::draw(f, &mut app)).unwrap();
         assert_eq!(app.hover, Some(Hit::TrackRow(1)));
+    }
+
+    #[test]
+    fn hovering_a_tab_underlines_it() {
+        let mut app = app_with_cover();
+        // " Tracks " lives at cols 12..20 of the header row.
+        app.mouse_pos = Some((14, 0));
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(app.hover, Some(Hit::Tab(Tab::Tracks)));
+        let buf = term.backend().buffer();
+        assert!(
+            buf.cell((14u16, 0u16))
+                .unwrap()
+                .modifier
+                .contains(Modifier::UNDERLINED),
+            "hovered tab title should be underlined"
+        );
+        // A different tab (" Playlists " at cols 0..11) is untouched.
+        assert!(
+            !buf.cell((3u16, 0u16))
+                .unwrap()
+                .modifier
+                .contains(Modifier::UNDERLINED),
+            "only the hovered title is underlined"
+        );
+        // Moving away clears the underline on the next draw.
+        app.mouse_pos = Some((50, 5));
+        term.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(app.hover, Some(Hit::TrackRow(0)));
+        let buf = term.backend().buffer();
+        assert!(
+            !buf.cell((14u16, 0u16))
+                .unwrap()
+                .modifier
+                .contains(Modifier::UNDERLINED),
+            "the underline follows the pointer"
+        );
     }
 
     #[test]

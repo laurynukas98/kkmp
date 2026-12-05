@@ -301,3 +301,115 @@ fn long_titles_are_truncated_not_wrapped_over_the_row() {
         );
     }
 }
+
+#[test]
+fn selecting_an_already_visible_row_leaves_the_view_alone() {
+    // Regression: the table state was rebuilt every frame at offset 0, so
+    // ratatui re-scrolled from the top on every draw and pinned the selected
+    // row to the bottom of the window. Wheel-scrolling to a middle row and
+    // clicking it made the whole view jump.
+    let mut a = populated("view-still");
+    let dir = helpers::fixture("view-still");
+    for i in 0..60 {
+        a.playlist.add(track(
+            &dir,
+            &format!("t{i:03}.mp3"),
+            &format!("Song {i}"),
+            "Artist",
+            60,
+        ));
+    }
+    a.rebuild_rows();
+
+    // Wheel down until row 50 is on screen: the first draw scrolls the bare
+    // minimum to bring it into view.
+    a.track_state.select(Some(50));
+    render(&mut a, 100, 30);
+    let scrolled = a.track_offset;
+    assert!(scrolled > 0, "row 50 should have needed scrolling to");
+
+    // A click on a row that is already visible must not move the view.
+    a.track_state.select(Some(45));
+    render(&mut a, 100, 30);
+    assert_eq!(
+        a.track_offset, scrolled,
+        "a mid-list selection must leave the scroll where the user put it"
+    );
+}
+
+#[test]
+fn the_playlists_list_keeps_its_scroll_too() {
+    let mut a = app("playlist-scroll");
+    a.tab = Tab::Playlists;
+    // The tab renders its cached metadata rows, one per saved playlist.
+    for i in 0..40 {
+        a.playlist_meta
+            .push((format!("pl{i:02}"), 3, std::time::Duration::from_secs(60)));
+    }
+    a.playlists_state.select(Some(35));
+    render(&mut a, 100, 30);
+    let scrolled = a.playlist_offset;
+    assert!(scrolled > 0, "row 35 should have needed scrolling to");
+
+    a.playlists_state.select(Some(30));
+    render(&mut a, 100, 30);
+    assert_eq!(a.playlist_offset, scrolled);
+}
+
+#[test]
+fn columns_default_to_the_classic_four_and_can_be_added() {
+    let mut a = populated("cols-default");
+    let s = render(&mut a, 100, 24);
+    for h in ["#", "TITLE", "ARTIST", "LENGTH"] {
+        assert!(s.contains(h), "{h} should show by default:\n{}", s.dump());
+    }
+    for h in ["FORMAT", "YEAR", "ALBUM"] {
+        assert!(!s.contains(h), "{h} should be hidden by default");
+    }
+
+    a.cols.format = true;
+    a.cols.year = true;
+    a.cols.album = true;
+    let s = render(&mut a, 100, 24);
+    for h in ["FORMAT", "YEAR", "ALBUM"] {
+        assert!(s.contains(h), "{h} should show once enabled:\n{}", s.dump());
+    }
+
+    a.cols.album = false;
+    let s = render(&mut a, 100, 24);
+    assert!(!s.contains("ALBUM"), "hiding a column removes its header");
+    assert!(s.contains("TITLE"), "the rest survive");
+}
+
+const BLOCKS: &str = "▁▂▃▄▅▆▇█";
+
+#[test]
+fn the_header_equalizer_shows_only_in_clear_space_while_playing() {
+    let mut a = populated("viz");
+    a.audio.set_playing_index(0);
+
+    // Wide terminal: the middle of the top line is clear, so the wave shows.
+    let s = render(&mut a, 100, 24);
+    let top = s.dump().lines().next().unwrap().to_string();
+    assert!(
+        top.chars().any(|c| BLOCKS.contains(c)),
+        "playing should animate the header:\n{top}"
+    );
+
+    // Narrow: the tab titles own the middle, so the wave disappears.
+    let s = render(&mut a, 40, 24);
+    let top = s.dump().lines().next().unwrap().to_string();
+    assert!(
+        !top.chars().any(|c| BLOCKS.contains(c)),
+        "overlap with text means vanish: {top}"
+    );
+
+    // Paused: nothing is playing, nothing reacts.
+    a.audio.pause();
+    let s = render(&mut a, 100, 24);
+    let top = s.dump().lines().next().unwrap().to_string();
+    assert!(
+        !top.chars().any(|c| BLOCKS.contains(c)),
+        "paused means no animation: {top}"
+    );
+}

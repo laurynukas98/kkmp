@@ -36,6 +36,13 @@ const SCAN_CAP: u64 = 512 << 10;
 /// Extract the embedded cover of a track, on disk or inside a zip. Returns
 /// `None` when there is none, the format is unsupported, or the file cannot
 /// be read.
+impl Cover {
+    /// Assemble from raw encoded bytes.
+    pub fn new(mime: String, data: Vec<u8>) -> Self {
+        Self { mime, data }
+    }
+}
+
 pub fn extract(path: &Path, entry: Option<&str>) -> Option<Cover> {
     let ext = entry
         .and_then(|e| {
@@ -165,10 +172,7 @@ fn standalone_cover(path: &Path, entry: Option<&str>) -> Option<Cover> {
             archive::open_entry(path, &hit.name)
                 .and_then(|mut s| s.read_to_end(&mut data))
                 .ok()?;
-            Some(Cover {
-                mime: mime_for(&ext),
-                data,
-            })
+            Some(Cover::new(mime_for(&ext), data))
         }
         // On disk: same idea over the track's directory.
         None => {
@@ -189,10 +193,7 @@ fn standalone_cover(path: &Path, entry: Option<&str>) -> Option<Cover> {
                 .map(|(_, e)| e.to_ascii_lowercase())
                 .unwrap_or_default();
             let data = std::fs::read(hit.path()).ok()?;
-            Some(Cover {
-                mime: mime_for(&ext),
-                data,
-            })
+            Some(Cover::new(mime_for(&ext), data))
         }
         _ => None,
     }
@@ -301,10 +302,7 @@ fn parse_apic(frame: &[u8]) -> Option<Cover> {
     } else {
         mime
     };
-    Some(Cover {
-        mime,
-        data: data.to_vec(),
-    })
+    Some(Cover::new(mime, data.to_vec()))
 }
 
 fn synchsafe(b: &[u8]) -> u32 {
@@ -360,14 +358,14 @@ fn flac_picture_payload(meta: &[u8]) -> Option<Cover> {
     if data.is_empty() || data.len() > MAX_COVER {
         return None;
     }
-    Some(Cover {
-        mime: if mime.is_empty() {
+    Some(Cover::new(
+        if mime.is_empty() {
             String::from("image/jpeg")
         } else {
             mime
         },
-        data: data.to_vec(),
-    })
+        data.to_vec(),
+    ))
 }
 
 fn be_u32(b: &[u8], at: usize) -> Option<u32> {
@@ -832,10 +830,7 @@ mod tests {
                 image::ImageFormat::Png,
             )
             .unwrap();
-        let cover = Cover {
-            mime: "image/png".into(),
-            data,
-        };
+        let cover = Cover::new("image/png".into(), data);
 
         let full = background_cells(&cover, 1, 1, 1.0).unwrap();
         let dim = background_cells(&cover, 1, 1, 0.5).unwrap();

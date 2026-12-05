@@ -10,14 +10,35 @@ use rodio::{OutputStream, Sink};
 /// Sentinel for "no track selected".
 pub const NONE: usize = usize::MAX;
 
+/// Spectrum bands behind the header equalizer, low to high.
+pub const VIZ_BANDS: usize = 16;
+
+/// Centre frequency of each band in Hz: log-spaced over the audible range so
+/// lows, mids and highs each get a fair share of the wave.
+const VIZ_FREQS: [f32; VIZ_BANDS] = [
+    40.0, 59.0, 87.0, 129.0, 191.0, 282.0, 416.0, 615.0, 909.0, 1343.0, 1985.0, 2934.0, 4335.0,
+    6406.0, 9467.0, 13989.0,
+];
+
+/// Peak envelope below which a band counts as silent and its glyph falls
+/// flat, so room noise between tracks does not keep the wave dancing.
+const VIZ_GATE: f32 = 0.03;
+
+/// Resonator damping: closer to 1 means a narrower, more selective band.
+const DAMPING: f32 = 0.985;
+
 /// Commands from the UI thread to the audio worker.
 #[derive(Debug, Clone)]
 pub enum Cmd {
     /// Play a file, or - with `entry` - the named file *inside* a zip/rar
-    /// archive at `path`.
+    /// archive at `path`. `paused` loads the track *without* starting audio,
+    /// so resuming a paused session never leaks a blip of sound: the flag is
+    /// part of the command, so the worker applies it before the first sample
+    /// instead of racing a later Pause.
     Play {
         path: PathBuf,
         entry: Option<String>,
+        paused: bool,
     },
     Pause,
     Resume,
@@ -46,6 +67,181 @@ struct Shared {
     audio_dead: AtomicBool,
     volume_permille: AtomicU64,
     audio_error: Mutex<Option<String>>,
+    /// Latest spectrum for the header equalizer, published by the playback
+    /// thread and read once per UI frame. An Arc so the sample tap on the
+    /// playback thread can hold a handle.
+    viz: Arc<Mutex<VizShared>>,
+}
+
+/// The published spectrum plus when it was last refreshed, so the UI can
+/// tell "quiet" from "stale".
+#[derive(Debug)]
+struct VizShared {
+    bands: [f32; VIZ_BANDS],
+    at: Instant,
+}
+
+impl Default for VizShared {
+    fn default() -> Self {
+        Self {
+            bands: [0.0; VIZ_BANDS],
+            at: Instant::now(),
+        }
+    }
+}
+
+/// One band: a damped two-pole resonator peaked at a centre frequency, with
+/// an envelope that follows how loud that band is right now.
+#[derive(Debug, Clone, Copy)]
+struct Band {
+    freq: f32,
+    coef: f32,
+    r2: f32,
+    q1: f32,
+    q2: f32,
+    env: f32,
+    /// Slow maximum of the envelope: what each band has been sounding at
+    /// recently. Levels are measured against it, not in absolute terms, so
+    /// a bass-heavy mix cannot pin the left half of the wave for ever.
+    peak: f32,
+    /// Per-sample decay of the peak memory, set from the device rate.
+    peak_decay: f32,
+}
+
+impl Band {
+    fn new(freq: f32) -> Self {
+        Self {
+            freq,
+            coef: 0.0,
+            r2: DAMPING * DAMPING,
+            q1: 0.0,
+            q2: 0.0,
+            env: 0.0,
+            peak: 0.0,
+            peak_decay: 1.0,
+        }
+    }
+
+    fn tune(&mut self, rate: u32) {
+        let theta = 2.0 * std::f32::consts::PI * self.freq / rate as f32;
+        self.coef = 2.0 * DAMPING * theta.cos();
+        // The peak memory forgets itself over a few seconds: long enough to
+        // read as "how loud has this band been", short enough to follow a
+        // song's moods.
+        self.peak_decay = (-0.25 / rate as f32).exp();
+    }
+
+    fn reset(&mut self) {
+        self.q1 = 0.0;
+        self.q2 = 0.0;
+        self.env = 0.0;
+        self.peak = 0.0;
+    }
+}
+
+/// Samples between two publishes to the UI (~6 ms at 44.1 kHz).
+const VIZ_PUBLISH: usize = 256;
+
+/// Taps the samples that actually reach the device and turns them into band
+/// levels. Lives on the playback thread; publishes into the shared state the
+/// UI reads once per frame.
+#[derive(Debug)]
+struct VizTap {
+    bands: [Band; VIZ_BANDS],
+    /// 0 until the first sample reveals the real rate, so tuning happens.
+    rate: u32,
+    since: usize,
+    out: Arc<Mutex<VizShared>>,
+}
+
+impl VizTap {
+    fn new(out: Arc<Mutex<VizShared>>) -> Self {
+        Self {
+            bands: std::array::from_fn(|i| Band::new(VIZ_FREQS[i])),
+            rate: 0,
+            since: VIZ_PUBLISH,
+            out,
+        }
+    }
+
+    fn push(&mut self, x: f32, rate: u32) {
+        if rate != self.rate {
+            self.rate = rate;
+            for b in self.bands.iter_mut() {
+                b.tune(rate);
+            }
+        }
+        for b in self.bands.iter_mut() {
+            let y = x + b.coef * b.q1 - b.r2 * b.q2;
+            b.q2 = b.q1;
+            b.q1 = y;
+            // Envelope follower: instant attack, ~125 ms release.
+            b.env = (b.env * (-8.0 / rate as f32).exp()).max(y.abs());
+            // The peak memory is what each glyph is measured against, so no
+            // band can pin the wave in absolute terms.
+            b.peak = b.env.max(b.peak * b.peak_decay);
+        }
+        self.since += 1;
+        if self.since >= VIZ_PUBLISH {
+            self.since = 0;
+            // A band's glyph shows how loud it is right now relative to its
+            // own recent self, gated by silence: absolute levels would pin
+            // the bass bands for the whole track.
+            let bands = self.bands.map(|b| {
+                let rel = (b.env / b.peak.max(1e-5)).sqrt();
+                let gate = (b.peak / VIZ_GATE).clamp(0.0, 1.0);
+                (rel * gate).clamp(0.0, 1.0)
+            });
+            if let Ok(mut g) = self.out.lock() {
+                g.bands = bands;
+                g.at = Instant::now();
+            }
+        }
+    }
+
+    /// A seek or a new track starts the envelopes from silence.
+    fn reset(&mut self) {
+        for b in self.bands.iter_mut() {
+            b.reset();
+        }
+        self.since = VIZ_PUBLISH;
+    }
+}
+
+/// Forwards everything to the inner source while feeding every sample to the
+/// equalizer tap, so the header animation reacts to what actually plays.
+struct VizSource<S: rodio::source::Source<Item = f32>> {
+    inner: S,
+    tap: VizTap,
+}
+
+impl<S: rodio::source::Source<Item = f32>> Iterator for VizSource<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        let x = self.inner.next()?;
+        self.tap.push(x, self.inner.sample_rate());
+        Some(x)
+    }
+}
+
+impl<S: rodio::source::Source<Item = f32>> rodio::source::Source for VizSource<S> {
+    fn current_frame_len(&self) -> Option<usize> {
+        self.inner.current_frame_len()
+    }
+    fn channels(&self) -> u16 {
+        self.inner.channels()
+    }
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.tap.reset();
+        self.inner.try_seek(pos)
+    }
 }
 
 /// What the worker owes the current track.
@@ -235,19 +431,33 @@ impl Audio {
     }
 
     pub fn play(&self, path: PathBuf, entry: Option<String>) {
+        self.play_inner(path, entry, false);
+    }
+
+    /// Queue a track but keep it paused - used when restoring a session that
+    /// was paused, so nothing is heard until the user presses play.
+    pub fn play_paused(&self, path: PathBuf, entry: Option<String>) {
+        self.play_inner(path, entry, true);
+    }
+
+    fn play_inner(&self, path: PathBuf, entry: Option<String>, paused: bool) {
         if self.simulated {
             let mut sim = self.sim.lock().unwrap();
             sim.path = Some(path);
             sim.duration = None;
             sim.start = Instant::now();
             sim.offset = Duration::ZERO;
-            sim.paused = false;
+            sim.paused = paused;
             drop(sim);
-            self.shared.paused.store(false, Ordering::SeqCst);
+            self.shared.paused.store(paused, Ordering::SeqCst);
             return;
         }
-        self.shared.paused.store(false, Ordering::SeqCst);
-        self.send(Cmd::Play { path, entry });
+        self.shared.paused.store(paused, Ordering::SeqCst);
+        self.send(Cmd::Play {
+            path,
+            entry,
+            paused,
+        });
     }
 
     pub fn pause(&self) {
@@ -360,6 +570,13 @@ impl Audio {
         self.shared.playing.store(NONE, Ordering::SeqCst);
     }
 
+    /// Latest spectrum bands from the playback thread, or None when the
+    /// device has been quiet for a while: nothing to animate from.
+    pub fn levels(&self) -> Option<[f32; VIZ_BANDS]> {
+        let v = self.shared.viz.lock().ok()?;
+        (v.at.elapsed() < Duration::from_millis(400)).then_some(v.bands)
+    }
+
     pub fn audio_error(&self) -> Option<String> {
         self.shared.audio_error.lock().unwrap().clone()
     }
@@ -432,13 +649,16 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
         //    flush is never delayed behind a blocking recv.
         if matches!(phase, Phase::Idle) {
             match rx.recv_timeout(TICK) {
-                Ok(cmd) => quitting |= handle_cmd(cmd, &mut phase, &mut current, &mut pending_seek),
+                Ok(cmd) => {
+                    quitting |=
+                        handle_cmd(cmd, &mut phase, &mut current, &mut pending_seek, &shared)
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
         while let Ok(cmd) = rx.try_recv() {
-            quitting |= handle_cmd(cmd, &mut phase, &mut current, &mut pending_seek);
+            quitting |= handle_cmd(cmd, &mut phase, &mut current, &mut pending_seek, &shared);
         }
 
         // 2. Run the current phase.
@@ -449,7 +669,10 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
                 // sources, so this returns promptly).
                 sink.clear();
                 shared.position_ms.store(0, Ordering::SeqCst);
-                shared.paused.store(false, Ordering::SeqCst);
+                // The paused flag is *not* cleared here: a Play that follows
+                // this flush carries its own paused state (set in
+                // handle_cmd), and a Stop already cleared it on the UI side.
+                // Clearing here would reopen the sound-leak race.
                 // A preempted track did not finish on its own: the UI already
                 // moved on, so no Finished event here.
                 current = None;
@@ -465,8 +688,25 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
                 match open_decoder(&path, entry.as_deref()) {
                     Some(dec) => {
                         current = Some((path, entry));
-                        sink.append(dec);
-                        sink.play();
+                        // Pause *before* appending, not after: a fresh rodio
+                        // sink starts in the playing state, and between the
+                        // append and the step-4 sync below the device could
+                        // pull a few samples of a track that is meant to load
+                        // paused - the short blip heard when reopening a
+                        // stopped or paused session.
+                        if shared.paused.load(Ordering::SeqCst) {
+                            sink.pause();
+                        }
+                        sink.append(VizSource {
+                            inner: dec,
+                            tap: VizTap::new(shared.viz.clone()),
+                        });
+                        // A paused load (restored session) never unpauses: the
+                        // step-4 sync below keeps the sink paused, so not one
+                        // sample reaches the device before the first resume.
+                        if !shared.paused.load(Ordering::SeqCst) {
+                            sink.play();
+                        }
                         if let Some(pos) = pending_seek.take() {
                             let _ = sink.try_seek(pos);
                         }
@@ -537,9 +777,18 @@ fn handle_cmd(
     phase: &mut Phase,
     current: &mut Option<LoadedTrack>,
     pending_seek: &mut Option<Duration>,
+    shared: &Arc<Shared>,
 ) -> bool {
     match cmd {
-        Cmd::Play { path, entry } => {
+        Cmd::Play {
+            path,
+            entry,
+            paused,
+        } => {
+            // The flag travels with the command and is applied *here*, before
+            // any decoding: a pause that arrives as a separate command could
+            // land after the worker already started sound.
+            shared.paused.store(paused, Ordering::SeqCst);
             *pending_seek = None;
             let same = current
                 .as_ref()
@@ -613,16 +862,24 @@ mod tests {
         let mut phase = Phase::Idle;
         let mut current = Some((PathBuf::from("/music/a.mp3"), None));
         let mut pending_seek = None;
+        let shared = Arc::new(Shared::default());
 
         handle_cmd(
             Cmd::Seek(Duration::from_secs(7)),
             &mut phase,
             &mut current,
             &mut pending_seek,
+            &shared,
         );
         assert!(pending_seek.is_some());
 
-        handle_cmd(Cmd::Stop, &mut phase, &mut current, &mut pending_seek);
+        handle_cmd(
+            Cmd::Stop,
+            &mut phase,
+            &mut current,
+            &mut pending_seek,
+            &shared,
+        );
         assert!(pending_seek.is_none(), "Stop must clear a queued seek");
         assert!(matches!(phase, Phase::Flush { then: None }));
     }
@@ -635,9 +892,10 @@ mod tests {
         let mut current = None;
         let mut pending_seek = None;
 
+        let shared = Arc::new(Shared::default());
         let mut quitting = false;
         for cmd in [Cmd::Seek(Duration::from_secs(3)), Cmd::Stop, Cmd::Quit] {
-            quitting |= handle_cmd(cmd, &mut phase, &mut current, &mut pending_seek);
+            quitting |= handle_cmd(cmd, &mut phase, &mut current, &mut pending_seek, &shared);
         }
         assert!(quitting);
         assert!(pending_seek.is_none());
@@ -651,14 +909,108 @@ mod tests {
         let path = PathBuf::from("/music/a.mp3");
         let mut current = Some((path.clone(), None));
         let mut pending_seek = None;
+        let shared = Arc::new(Shared::default());
 
         handle_cmd(
-            Cmd::Play { path, entry: None },
+            Cmd::Play {
+                path,
+                entry: None,
+                paused: false,
+            },
             &mut phase,
             &mut current,
             &mut pending_seek,
+            &shared,
         );
         assert!(matches!(phase, Phase::Idle));
         assert_eq!(pending_seek, Some(Duration::ZERO));
+    }
+
+    /// The paused flag rides with the command and is applied when the command
+    /// is collected - before any decoding, so the worker can never start
+    /// sound for a track that is meant to load paused.
+    #[test]
+    fn a_paused_play_command_parks_the_flag_before_loading() {
+        let mut phase = Phase::Idle;
+        let mut current = None;
+        let mut pending_seek = None;
+        let shared = Arc::new(Shared::default());
+
+        handle_cmd(
+            Cmd::Play {
+                path: PathBuf::from("/music/a.mp3"),
+                entry: None,
+                paused: true,
+            },
+            &mut phase,
+            &mut current,
+            &mut pending_seek,
+            &shared,
+        );
+        assert!(
+            shared.paused.load(Ordering::SeqCst),
+            "the flag must be set when the command is collected"
+        );
+        assert!(matches!(phase, Phase::Load(_)));
+    }
+}
+
+#[cfg(test)]
+mod viz_tests {
+    use super::*;
+
+    #[test]
+    fn a_sine_light_its_own_band() {
+        let rate = 16_000u32;
+        let mut tap = VizTap::new(Arc::new(Mutex::new(VizShared::default())));
+        // 615 Hz is band 7's centre frequency.
+        for n in 0..8_000 {
+            let x = (2.0 * std::f32::consts::PI * 640.0 * n as f32 / rate as f32).sin();
+            tap.push(x, rate);
+        }
+        let bands = tap.bands.map(|b| b.env);
+        assert!(
+            bands[7] > bands[0] && bands[7] > bands[15] && bands[7] > 0.5,
+            "640 Hz should light band 7, got {bands:?}"
+        );
+    }
+
+    #[test]
+    fn the_bass_does_not_stay_up_when_the_highs_take_over() {
+        // The complaint the whole scaling exists for: with absolute levels a
+        // bass-heavy track pins the left half of the wave for minutes. Here a
+        // loud bass sine is followed by highs only; once the bass goes quiet
+        // its band must fall back while the high band rises.
+        let shared = Arc::new(Mutex::new(VizShared::default()));
+        let mut tap = VizTap::new(shared.clone());
+        let rate = 44_100u32;
+        let mut t = 0.0f32;
+        for _ in 0..22_050 {
+            let x = (2.0 * std::f32::consts::PI * 60.0 * t).sin() * 0.9;
+            tap.push(x, rate);
+            t += 1.0 / rate as f32;
+        }
+        let bass = shared.lock().unwrap().bands;
+        assert!(bass[1] > 0.8, "loud bass should light its band: {bass:?}");
+
+        for _ in 0..17_640 {
+            let x = (2.0 * std::f32::consts::PI * 9467.0 * t).sin() * 0.3;
+            tap.push(x, rate);
+            t += 1.0 / rate as f32;
+        }
+        let bands = shared.lock().unwrap().bands;
+        assert!(
+            bands[15] > bands[1],
+            "the high band must take over once the bass stops: {bands:?}"
+        );
+    }
+
+    #[test]
+    fn silence_leaves_every_band_flat() {
+        let mut tap = VizTap::new(Arc::new(Mutex::new(VizShared::default())));
+        for _ in 0..4_000 {
+            tap.push(0.0, 16_000);
+        }
+        assert!(tap.bands.iter().all(|b| b.env < 0.001));
     }
 }

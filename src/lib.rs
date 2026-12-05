@@ -8,10 +8,11 @@ pub mod error;
 pub mod playlist;
 pub mod queue;
 pub mod scanner;
+pub mod session;
 pub mod storage;
 pub mod track;
 pub mod ui;
 
-pub use app::{App, AppCommand, Focus, Mode, Tab};
+pub use app::{App, AppCommand, Focus, Menu, MenuKind, Mode, Tab};
 pub use error::{Error, Result};
 pub use playlist::RepeatMode;

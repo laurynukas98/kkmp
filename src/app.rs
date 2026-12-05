@@ -4,13 +4,15 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
+use serde::{Deserialize, Serialize};
 
 use crate::archive;
-use crate::audio::{Audio, Event};
+use crate::audio::{Audio, Event, VIZ_BANDS};
 use crate::cover::Cover;
 use crate::playlist::{Playlist, RepeatMode};
 use crate::queue::{Queue, Step};
 use crate::scanner::{self, suggest_playlist_name};
+use crate::session::{self, Session};
 use crate::storage::Store;
 use crate::track::Track;
 use crate::ui::{Hit, HitMap};
@@ -49,6 +51,124 @@ pub enum Focus {
     SeekBar,
 }
 
+/// Which level of the track context menu is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKind {
+    /// "Remove from playlist" / "Add to playlist ›".
+    Root,
+    /// Pick one of the other playlists to copy the track into.
+    AddTo,
+    /// Show / hide a table column; opened by right-clicking the header.
+    Cols,
+}
+
+/// One table column that can be hidden or shown from the header menu, in
+/// display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Col {
+    Num,
+    Title,
+    Artist,
+    Length,
+    Format,
+    Year,
+    Album,
+}
+
+impl Col {
+    pub const ALL: [Col; 7] = [
+        Col::Num,
+        Col::Title,
+        Col::Artist,
+        Col::Length,
+        Col::Format,
+        Col::Year,
+        Col::Album,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Col::Num => "#",
+            Col::Title => "TITLE",
+            Col::Artist => "ARTIST",
+            Col::Length => "LENGTH",
+            Col::Format => "FORMAT",
+            Col::Year => "YEAR",
+            Col::Album => "ALBUM",
+        }
+    }
+}
+
+/// Which table columns are visible. The default is what the player has
+/// always shown: #, TITLE, ARTIST, LENGTH.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cols {
+    pub num: bool,
+    pub title: bool,
+    pub artist: bool,
+    pub length: bool,
+    pub format: bool,
+    pub year: bool,
+    pub album: bool,
+}
+
+impl Default for Cols {
+    fn default() -> Self {
+        Self {
+            num: true,
+            title: true,
+            artist: true,
+            length: true,
+            format: false,
+            year: false,
+            album: false,
+        }
+    }
+}
+
+impl Cols {
+    pub fn visible(&self, c: Col) -> bool {
+        match c {
+            Col::Num => self.num,
+            Col::Title => self.title,
+            Col::Artist => self.artist,
+            Col::Length => self.length,
+            Col::Format => self.format,
+            Col::Year => self.year,
+            Col::Album => self.album,
+        }
+    }
+
+    pub fn toggle(&mut self, c: Col) {
+        let v = self.visible(c);
+        match c {
+            Col::Num => self.num = !v,
+            Col::Title => self.title = !v,
+            Col::Artist => self.artist = !v,
+            Col::Length => self.length = !v,
+            Col::Format => self.format = !v,
+            Col::Year => self.year = !v,
+            Col::Album => self.album = !v,
+        }
+    }
+}
+
+/// The open track context menu: right-click a track row or press `m`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Menu {
+    pub kind: MenuKind,
+    /// Cursor within the entries of the current level.
+    pub sel: usize,
+    /// Playlist index of the track the menu belongs to.
+    pub track: usize,
+    /// False when the track belongs to a browsed (non-live) copy.
+    pub live: bool,
+    /// Screen position the popup anchors to (below and right of the row,
+    /// clamped to the screen while drawing).
+    pub at: (u16, u16),
+}
+
 /// Everything the player owns: the playlists on disk, the working playlist, the
 /// play queue, and the audio worker.
 pub struct App {
@@ -70,7 +190,14 @@ pub struct App {
     pub input: String,
 
     pub track_state: ListState,
+    /// Table column visibility, toggled from the header menu and kept in
+    /// the session.
+    pub cols: Cols,
+    /// Scroll offsets of the three lists, kept between frames so a click or
+    /// a wheel notch on an already-visible row never snaps the view.
     pub track_offset: usize,
+    pub playlist_offset: usize,
+    pub now_offset: usize,
     /// Click targets for the current frame, rebuilt by ui::draw.
     pub hits: HitMap,
     /// Last pointer position, so hover survives redraws.
@@ -78,6 +205,9 @@ pub struct App {
     /// What the pointer is over in the current layout; ui::draw re-derives it
     /// from `mouse_pos` every frame so scrolling cannot leave it stale.
     pub hover: Option<Hit>,
+    /// Smoothed spectrum levels for the header equalizer, refreshed every
+    /// frame in ui::draw.
+    pub viz: [f32; VIZ_BANDS],
     /// Left button held down, for seek drags.
     mouse_held: bool,
     /// The previous click, so a second one nearby counts as a double-click.
@@ -111,6 +241,8 @@ pub struct App {
     pub quit: bool,
     pub help: bool,
     pub show_path: bool,
+    /// The open track context menu, if any.
+    pub menu: Option<Menu>,
 
     /// Cover art for the current track, extracted once on load. The UI caches
     /// the rendered cells keyed by box size so a resize does not re-decode.
@@ -151,10 +283,14 @@ impl App {
             mode: Mode::Normal,
             input: String::new(),
             track_state: ListState::default(),
+            cols: Cols::default(),
             track_offset: 0,
+            playlist_offset: 0,
+            now_offset: 0,
             hits: HitMap::default(),
             mouse_pos: None,
             hover: None,
+            viz: [0.0; VIZ_BANDS],
             mouse_held: false,
             last_click: None,
             double_click_window: Duration::from_millis(400),
@@ -170,6 +306,7 @@ impl App {
             error_at: std::time::Instant::now(),
             shown_error: None,
             confirm_remove: None,
+            menu: None,
             dirty: false,
             cover: None,
             cover_bg: None,
@@ -249,6 +386,8 @@ impl App {
                 self.now_state
                     .select(if count == 0 { None } else { Some(0) });
                 self.track_offset = 0;
+                self.playlist_offset = 0;
+                self.now_offset = 0;
                 self.dirty = false;
                 self.rebuild_rows();
                 self.status = format!("Loaded {name} ({count} tracks)");
@@ -324,6 +463,48 @@ impl App {
     /// Persist the working playlist, honouring `save --as NAME` and refusing to
     /// write two files with the same name. While browsing another playlist,
     /// this saves the browsed copy (under its own name, or `NAME`).
+    /// Write the working playlist (or the browsed copy) back to disk right
+    /// after an edit, so a playlist that exists as a file never drifts from
+    /// what the player shows and never asks to be saved again. A playlist
+    /// with no file yet (a fresh scan, not named with :save / --new) keeps
+    /// the unsaved marker until the user gives it one.
+    fn persist_current(&mut self) {
+        let (pl, name) = if self.browsing() {
+            match self.browse.clone() {
+                Some(b) => {
+                    let name = b.name.clone();
+                    (b, name)
+                }
+                None => return,
+            }
+        } else {
+            (self.playlist.clone(), self.active.clone())
+        };
+        if name.is_empty() || !self.store.exists(&name) {
+            // Nothing on disk to update yet.
+            self.dirty = true;
+            return;
+        }
+        if let Err(e) = self.store.save(&pl) {
+            self.error = Some(e.to_string());
+            return;
+        }
+        // Keep the Playlists tab's cached counts and durations in step with
+        // the file we just wrote.
+        self.refresh_meta(&name, &pl);
+    }
+
+    /// Update one playlist's cached (count, duration) in place, without
+    /// re-reading every playlist from disk - edits can arrive key-repeat
+    /// fast. A name that is not cached yet means the file is new to the
+    /// store, so the whole list gets rebuilt.
+    fn refresh_meta(&mut self, name: &str, pl: &Playlist) {
+        match self.playlist_meta.iter_mut().find(|(n, _, _)| n == name) {
+            Some(entry) => *entry = (name.to_string(), pl.len(), pl.total_duration()),
+            None => self.refresh_playlists(),
+        }
+    }
+
     pub fn save_playlist(&mut self, as_name: Option<&str>) {
         if self.browse.is_some() {
             let mut pl = self.browse.clone().expect("checked above");
@@ -477,6 +658,10 @@ impl App {
                     t.album = info.album;
                     touched = true;
                 }
+                if t.year.is_none() {
+                    t.year = info.year;
+                    touched = true;
+                }
                 if touched {
                     q.updated += 1;
                 }
@@ -494,7 +679,7 @@ impl App {
         if done {
             self.probe_queue = None;
             if updated > 0 {
-                self.dirty = true;
+                self.persist_current();
             }
             self.status = format!("{len} track(s), read metadata for {updated}");
         } else {
@@ -543,6 +728,22 @@ impl App {
     pub fn current_track(&self) -> Option<&Track> {
         self.current_index()
             .and_then(|i| self.playlist.tracks.get(i))
+    }
+
+    /// Terminal window title: the loaded track as "Artist - Title", just the
+    /// title when there is no artist tag, and the app name when nothing is
+    /// loaded. Painted into the terminal by `run_tui` whenever it changes.
+    pub fn window_title(&self) -> String {
+        match self.current_track() {
+            Some(t) => {
+                let title = t.display_title();
+                match t.artist.as_deref().map(str::trim) {
+                    Some(a) if !a.is_empty() => format!("{a} - {title}"),
+                    _ => title,
+                }
+            }
+            None => "kkmp".into(),
+        }
     }
 
     pub fn selected_track(&self) -> Option<usize> {
@@ -638,7 +839,7 @@ impl App {
                 self.queue.note_added();
             }
         }
-        self.dirty = true;
+        self.persist_current();
         self.rebuild_rows();
         if self.probe {
             // Kick off an incremental metadata pass; the event loop advances it
@@ -707,7 +908,7 @@ impl App {
             if !self.browsing() {
                 self.queue.note_added();
             }
-            self.dirty = true;
+            self.persist_current();
             self.rebuild_rows();
             self.status = format!("Added {added} track(s) from {}", path.display());
         } else {
@@ -720,18 +921,207 @@ impl App {
             self.error = Some("no track selected".into());
             return;
         };
-        let Some(track) = self.playlist.tracks.get(idx) else {
+        // The selection indexes whatever the Tracks tab shows: while browsing,
+        // that is the browsed copy, not the live playlist.
+        self.copy_track_to(idx, !self.browsing(), playlist);
+    }
+
+    /// Every saved playlist the context menu can offer as an "add to" target:
+    /// all of them except the playlist the menu's track comes from. While a
+    /// browsed copy is open, the *live* playlist stays a valid target (the
+    /// common case: "copy this into what is playing"), so only the browsed
+    /// source is filtered out - and vice versa.
+    pub fn add_to_candidates(&self, live: bool) -> Vec<String> {
+        let source = if live {
+            Some(self.active.clone())
+        } else {
+            self.browse.as_ref().map(|b| b.name.clone())
+        };
+        self.playlist_names
+            .iter()
+            .filter(|n| source.as_deref() != Some(n.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// `m`: open the context menu for the selected track of the current tab.
+    pub fn open_menu_for_selection(&mut self) {
+        let (track, live, hit) = match self.tab {
+            Tab::Playlists => return,
+            Tab::NowPlaying => match self.now_state.selected() {
+                Some(i) => (i, true, Hit::NowRow(i)),
+                None => {
+                    self.error = Some("no track selected".into());
+                    return;
+                }
+            },
+            Tab::Tracks => match self.selected_track() {
+                Some(i) => (i, !self.browsing(), Hit::TrackRow(i)),
+                None => {
+                    self.error = Some("no track selected".into());
+                    return;
+                }
+            },
+        };
+        // Anchor just under the row the menu belongs to; the popup is clamped
+        // to the screen while drawing. Without a known rect (no draw yet),
+        // fall back to the upper-left third.
+        let at = self
+            .hits
+            .entries()
+            .iter()
+            .rev()
+            .find(|(_, h)| *h == hit)
+            .map(|(r, _)| {
+                (
+                    r.x,
+                    (r.y + r.height).min(self.screen.height.saturating_sub(1)),
+                )
+            })
+            .unwrap_or((self.screen.width / 4, self.screen.height / 3));
+        self.menu = Some(Menu {
+            kind: MenuKind::Root,
+            sel: 0,
+            track,
+            live,
+            at,
+        });
+    }
+
+    /// Right button press: open the menu on a track row, activate a menu
+    /// entry, or close whatever is open.
+    fn on_right_click(&mut self, x: u16, y: u16) -> bool {
+        if self.menu.is_some() {
+            match self.hits.at(x, y).map(|(_, h)| h) {
+                Some(Hit::MenuEntry(i)) => self.menu_activate(i),
+                _ => self.menu = None,
+            }
+            return true;
+        }
+        match self.hits.at(x, y).map(|(_, h)| h) {
+            Some(Hit::TrackRow(p)) => {
+                self.track_state.select(Some(p));
+                self.menu = Some(Menu {
+                    kind: MenuKind::Root,
+                    sel: 0,
+                    track: p,
+                    live: !self.browsing(),
+                    at: (x, y.saturating_add(1)),
+                });
+                true
+            }
+            Some(Hit::NowRow(p)) => {
+                self.now_state.select(Some(p));
+                self.menu = Some(Menu {
+                    kind: MenuKind::Root,
+                    sel: 0,
+                    track: p,
+                    live: true,
+                    at: (x, y.saturating_add(1)),
+                });
+                true
+            }
+            Some(Hit::Header) => {
+                self.menu = Some(Menu {
+                    kind: MenuKind::Cols,
+                    sel: 0,
+                    track: 0,
+                    live: false,
+                    at: (x, y.saturating_add(1)),
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// How many entries the current menu level shows.
+    fn menu_len(&self) -> usize {
+        match self.menu {
+            Some(Menu {
+                kind: MenuKind::Root,
+                ..
+            }) => 2,
+            Some(Menu {
+                kind: MenuKind::AddTo,
+                live,
+                ..
+            }) => self.add_to_candidates(live).len().max(1),
+            Some(Menu {
+                kind: MenuKind::Cols,
+                ..
+            }) => Col::ALL.len(),
+            None => 0,
+        }
+    }
+
+    /// Execute the selected (or clicked) entry of the open menu.
+    fn menu_activate(&mut self, sel: usize) {
+        let Some(menu) = self.menu.clone() else {
             return;
         };
-        let track = track.clone();
+        match menu.kind {
+            // Toggling keeps the menu open so several columns can be set
+            // in one go; the check marks update in place.
+            MenuKind::Cols => {
+                if let Some(c) = Col::ALL.get(sel) {
+                    self.cols.toggle(*c);
+                }
+            }
+            MenuKind::Root => match sel {
+                0 => {
+                    self.menu = None;
+                    self.remove_track(menu.track, menu.live);
+                }
+                _ => {
+                    if self.add_to_candidates(menu.live).is_empty() {
+                        self.status = "no other playlists yet - :new <name>".into();
+                    } else {
+                        let m = self.menu.as_mut().expect("menu open");
+                        m.kind = MenuKind::AddTo;
+                        m.sel = 0;
+                    }
+                }
+            },
+            MenuKind::AddTo => {
+                let names = self.add_to_candidates(menu.live);
+                if let Some(name) = names.get(sel).cloned() {
+                    self.menu = None;
+                    self.copy_track_to(menu.track, menu.live, &name);
+                }
+            }
+        }
+    }
+
+    /// Copy a track (from the live or a browsed playlist) into another saved
+    /// playlist, without touching the source.
+    /// Copy a track (from the live or a browsed playlist) into another saved
+    /// playlist, without touching the source. When the target is the playlist
+    /// that is playing, the in-memory live copy grows with it (queue included),
+    /// so the Now Playing section shows the new track right away.
+    fn copy_track_to(&mut self, index: usize, live: bool, playlist: &str) {
+        let track = if live {
+            self.playlist.tracks.get(index).cloned()
+        } else {
+            self.browse
+                .as_ref()
+                .and_then(|b| b.tracks.get(index).cloned())
+        };
+        let Some(track) = track else { return };
         match self.store.load(playlist) {
             Ok(mut pl) => {
-                if pl.add(track) {
+                if pl.add(track.clone()) {
                     match self.store.save(&pl) {
                         Ok(_) => {
                             self.status = format!("Added to {playlist} (now {} tracks)", pl.len());
+                            if playlist == self.active && self.playlist.add(track) {
+                                // The target is the live playlist: grow the
+                                // in-memory copy and the queue to match, or
+                                // Now Playing keeps showing the old list.
+                                self.queue.note_added();
+                                self.rebuild_rows();
+                            }
                             self.refresh_playlists();
-                            self.dirty = true;
                         }
                         Err(e) => self.error = Some(e.to_string()),
                     }
@@ -803,7 +1193,7 @@ impl App {
         if live {
             self.queue.note_removed(index);
         }
-        self.dirty = true;
+        self.persist_current();
         self.rebuild_rows();
         if is_playing {
             // Editing away the track that is playing must not leave the audio
@@ -865,7 +1255,7 @@ impl App {
         if live {
             self.queue.note_swapped(idx, to);
         }
-        self.dirty = true;
+        self.persist_current();
         self.status = if delta < 0 {
             "Moved up".to_string()
         } else {
@@ -877,7 +1267,7 @@ impl App {
         let live = !self.browsing();
         let playing = if live { self.current_index() } else { None };
         self.visible_mut().sort_tracks();
-        self.dirty = true;
+        self.persist_current();
         if live {
             // The indices moved, so rebuild the order and jump back to the
             // track that was playing.
@@ -904,7 +1294,7 @@ impl App {
         self.cancel_probe();
         self.playlist.clear();
         self.queue.note_cleared();
-        self.dirty = true;
+        self.persist_current();
         self.rebuild_rows();
         self.status = "Cleared all tracks".into();
     }
@@ -913,6 +1303,13 @@ impl App {
 
     /// (Re)start whatever `queue` currently points at. `None` stops the audio.
     fn start_current<F: FnOnce(&mut App) -> Option<usize>>(&mut self, pick: F) {
+        self.start_current_with(pick, false);
+    }
+
+    /// Same, but `paused` loads the track *without* starting audio - the flag
+    /// travels inside the play command, so no sound leaks before the first
+    /// resume (restoring a paused session used to blip the track opening).
+    fn start_current_with<F: FnOnce(&mut App) -> Option<usize>>(&mut self, pick: F, paused: bool) {
         let idx = match pick(self) {
             Some(i) => i,
             None => {
@@ -952,7 +1349,11 @@ impl App {
         self.cover = crate::cover::extract(&path, entry.as_deref());
         self.cover_bg = None;
         // play() resets the simulated clock, so the duration has to be set after.
-        self.audio.play(path, entry);
+        if paused {
+            self.audio.play_paused(path, entry);
+        } else {
+            self.audio.play(path, entry);
+        }
         self.audio.set_sim_duration(self.duration_of(idx));
         self.sync_selection_to_now_playing();
     }
@@ -993,10 +1394,27 @@ impl App {
                 return true;
             }
             MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => return false,
+            MouseEventKind::Down(MouseButton::Right) => {
+                return self.on_right_click(m.column, m.row) || hover_changed;
+            }
             MouseEventKind::Down(_) => {}
         }
         if !matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
             return hover_changed;
+        }
+        // With the context menu open, clicks are either entries (activate)
+        // or "somewhere else" (close, and carry on as a normal click when
+        // there is something to click). The popup body itself swallows the
+        // click so it never reaches the rows underneath.
+        if self.menu.is_some() {
+            match self.hits.at(m.column, m.row).map(|(_, h)| h) {
+                Some(Hit::MenuEntry(i)) => {
+                    self.menu_activate(i);
+                    return true;
+                }
+                Some(Hit::MenuBody) => return true,
+                _ => self.menu = None,
+            }
         }
         let Some((rect, hit)) = self.hits.at(m.column, m.row) else {
             return hover_changed;
@@ -1012,6 +1430,9 @@ impl App {
                 self.focus = Focus::List;
                 true
             }
+            // Left-clicking the header does nothing; the column menu is
+            // right-click only.
+            Hit::Header => false,
             Hit::Transport => {
                 self.toggle_play();
                 true
@@ -1049,6 +1470,8 @@ impl App {
                 }
                 true
             }
+            // Handled by the menu interplay above; unreachable here.
+            Hit::MenuEntry(_) | Hit::MenuBody => false,
         };
         acted || hover_changed
     }
@@ -1123,6 +1546,89 @@ impl App {
     pub fn stop(&mut self) {
         self.audio.stop();
         self.status = "Stopped".into();
+    }
+
+    /// q / Esc: quit, but never silently throw away unsaved playlist edits.
+    fn request_quit(&mut self) {
+        // Same guard as :quit - losing an hour of editing by tapping one
+        // key is the worst possible surprise.
+        if self.dirty {
+            self.error =
+                Some("unsaved playlist changes - press :save first, or :quit --force".into());
+        } else {
+            self.quit = true;
+        }
+    }
+
+    // ------------------------------------------------------------- session
+
+    /// Snapshot of everything needed to resume this playback later.
+    pub fn session(&self) -> Session {
+        Session {
+            playlist: if self.playlist.is_empty() {
+                None
+            } else {
+                Some(self.active.clone())
+            },
+            track_index: self.current_index(),
+            position_ms: self.audio.position().as_millis() as u64,
+            was_playing: self.audio.playing_index().is_some() && !self.audio.is_paused(),
+            volume: self.volume,
+            muted: self.muted_from.is_some(),
+            shuffle: self.queue.shuffle_enabled(),
+            shuffle_seed: self.queue.seed(),
+            repeat: self.repeat,
+            cols: self.cols,
+        }
+    }
+
+    /// Pick up a saved session: reopen the playlist, put the queue back on the
+    /// same track and position, and restore the mixer and play modes. Anything
+    /// that no longer exists (deleted playlist, removed track) degrades
+    /// gracefully - at worst the app simply starts empty.
+    pub fn restore_session(&mut self, s: &Session) {
+        // Column choice applies whether or not a playlist comes back with
+        // the session.
+        self.cols = s.cols;
+        let Some(name) = s.playlist.clone() else {
+            return;
+        };
+        if !self.store.exists(&name) {
+            return;
+        }
+        // Mixer and modes first: open_playlist() below must not clobber them.
+        self.set_volume(s.volume);
+        if s.muted && self.muted_from.is_none() {
+            self.toggle_mute();
+        }
+        self.set_repeat(s.repeat);
+        // Same seed, same shuffle order as the last run.
+        self.queue.reseed(s.shuffle_seed);
+        self.set_shuffle(s.shuffle);
+
+        self.open_playlist(&name);
+        let idx = match s.track_index {
+            Some(i) if i < self.playlist.len() => Some(i),
+            _ => None,
+        };
+        if let Some(i) = idx {
+            if self.queue.jump_to(i).is_some() {
+                // A session that was paused loads paused: the paused flag is
+                // part of the play command, so the sink never opens a sound
+                // window before the user presses play.
+                self.start_current_with(|app| app.queue.current(), !s.was_playing);
+                if s.position_ms > 0 {
+                    self.audio.seek(Duration::from_millis(s.position_ms));
+                }
+                if !s.was_playing {
+                    self.status = format!("Resumed {name} - space to play");
+                } else {
+                    self.status = format!("Resumed {name}");
+                }
+                return;
+            }
+        }
+        self.status = format!("Resumed {name} (previous track is gone)");
     }
 
     /// User pressed "next": always advances, wrapping at the end.
@@ -1353,7 +1859,7 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
     use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event as CEvent};
     use crossterm::execute;
     use crossterm::terminal::{
-        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle,
     };
     use ratatui::backend::CrosstermBackend;
     use ratatui::Terminal;
@@ -1368,6 +1874,15 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
     let mut terminal = Terminal::new(backend).map_err(crate::error::Error::Io)?;
 
     let frame_target = Duration::from_millis(120);
+    // Window title follows the playing track; only repaint when it changes so
+    // terminals are not spammed with escape sequences every frame.
+    let mut last_title = String::new();
+    // The session is saved every few seconds while anything changes, and once
+    // more on the way out, so even an abrupt terminal close loses at most a
+    // few seconds of position.
+    let session_path = session::path_for(app.store.dir());
+    let mut last_saved: Option<Session> = None;
+    let mut last_save = std::time::Instant::now();
     let result = (|| -> std::result::Result<(), crate::error::Error> {
         let mut last_draw = std::time::Instant::now();
         let mut need_draw = true;
@@ -1390,14 +1905,33 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
                     _ => {}
                 }
             }
+            let title = app.window_title();
+            if title != last_title {
+                execute!(out, SetTitle(title.clone())).ok();
+                last_title = title;
+            }
             app.tick();
+            if last_save.elapsed() >= Duration::from_secs(5) {
+                let s = app.session();
+                if Some(&s) != last_saved.as_ref() {
+                    session::save(&session_path, &s);
+                    last_saved = Some(s);
+                }
+                last_save = std::time::Instant::now();
+            }
         }
         Ok(())
     })();
 
+    // Final save, unconditionally: the quit key may have changed things in
+    // the last few seconds since the periodic one.
+    session::save(&session_path, &app.session());
+
     disable_raw_mode().ok();
     execute!(std::io::stdout(), DisableMouseCapture).ok();
     execute!(std::io::stdout(), LeaveAlternateScreen).ok();
+    // Leave the terminal back at its plain name instead of a stale song title.
+    execute!(std::io::stdout(), SetTitle("kkmp".to_string())).ok();
     app.audio.stop();
     result
 }
@@ -1464,7 +1998,48 @@ impl App {
         }
     }
 
+    /// Keys while the track context menu is open.
+    fn on_menu_key(&mut self, key: KeyEvent) {
+        let len = self.menu_len();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(m) = &mut self.menu {
+                    m.sel = m.sel.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(m) = &mut self.menu {
+                    m.sel = (m.sel + 1).min(len.saturating_sub(1));
+                }
+            }
+            KeyCode::Enter => {
+                let sel = self.menu.as_ref().map(|m| m.sel).unwrap_or(0);
+                self.menu_activate(sel);
+            }
+            KeyCode::Esc => {
+                // In the submenu, Esc goes one level up; at the root it
+                // closes the menu.
+                let back = matches!(self.menu.as_ref().map(|m| m.kind), Some(MenuKind::AddTo));
+                if back {
+                    if let Some(m) = &mut self.menu {
+                        m.kind = MenuKind::Root;
+                        m.sel = 0;
+                    }
+                } else {
+                    self.menu = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn on_normal_key(&mut self, key: KeyEvent) {
+        // The context menu is modal: it owns every key while open.
+        if self.menu.is_some() {
+            self.on_menu_key(key);
+            return;
+        }
+
         // A pending "delete this playlist?" prompt swallows the next key.
         if self.confirm_remove.is_some() {
             let idx = self.confirm_remove.take().unwrap();
@@ -1495,6 +2070,11 @@ impl App {
                 KeyCode::Home => self.seek_to_fraction(0.0),
                 KeyCode::End => self.seek_to_fraction(1.0),
                 KeyCode::Char(' ') => self.toggle_play(),
+                // Transport stays global even while the seek bar owns the
+                // horizontal keys.
+                KeyCode::Char('n') | KeyCode::Char(']') => self.next_track(),
+                KeyCode::Char('p') | KeyCode::Char('[') => self.previous_track(),
+                KeyCode::Char('s') => self.stop(),
                 _ => {}
             }
             return;
@@ -1517,7 +2097,13 @@ impl App {
                 return;
             }
             KeyCode::Esc => {
-                self.help = false;
+                // Esc closes what is open first - help, a browsed playlist, a
+                // filter - and only quits when there is nothing left to close,
+                // under the same guard as q.
+                if self.help {
+                    self.help = false;
+                    return;
+                }
                 self.error = None;
                 if self.browse.is_some() {
                     // Leave the browsed copy; Tracks goes back to the live list.
@@ -1531,7 +2117,9 @@ impl App {
                     self.filter.clear();
                     self.rebuild_rows();
                     self.status = "Filter cleared".into();
+                    return;
                 }
+                self.request_quit();
                 return;
             }
             KeyCode::Tab | KeyCode::BackTab => {
@@ -1564,16 +2152,12 @@ impl App {
                 self.previous_track();
                 return;
             }
+            KeyCode::Char('s') => {
+                self.stop();
+                return;
+            }
             KeyCode::Char('q') => {
-                // Same guard as :quit - losing an hour of editing by tapping one
-                // key is the worst possible surprise.
-                if self.dirty {
-                    self.error = Some(
-                        "unsaved playlist changes - press :save first, or :quit --force".into(),
-                    );
-                } else {
-                    self.quit = true;
-                }
+                self.request_quit();
                 return;
             }
             KeyCode::Char('S') => {
@@ -1597,6 +2181,10 @@ impl App {
                 return;
             }
             KeyCode::Char('m') => {
+                self.open_menu_for_selection();
+                return;
+            }
+            KeyCode::Char('M') => {
                 self.toggle_mute();
                 return;
             }
@@ -1942,7 +2530,9 @@ impl App {
             AppCommand::Probe => {
                 let t0 = std::time::Instant::now();
                 let n = scanner::probe_all(&mut self.visible_mut().tracks);
-                self.dirty = n > 0;
+                if n > 0 {
+                    self.persist_current();
+                }
                 self.status = format!(
                     "Read duration/tags for {n} track(s) in {:.1}s",
                     t0.elapsed().as_secs_f32()

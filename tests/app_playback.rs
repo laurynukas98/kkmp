@@ -589,10 +589,10 @@ fn plus_and_minus_change_the_volume() {
         "- lowers the volume, got {}",
         a.volume
     );
-    a.on_key(key(KeyCode::Char('m')));
-    assert_eq!(a.volume, 0.0, "m mutes");
-    a.on_key(key(KeyCode::Char('m')));
-    assert!(a.volume > 0.0, "m again unmutes");
+    a.on_key(key(KeyCode::Char('M')));
+    assert_eq!(a.volume, 0.0, "M mutes");
+    a.on_key(key(KeyCode::Char('M')));
+    assert!(a.volume > 0.0, "M again unmutes");
 }
 
 #[test]
@@ -743,7 +743,16 @@ fn editing_a_browsed_playlist_does_not_touch_the_live_one() {
     assert_eq!(a.visible().len(), 3);
     assert_eq!(a.playlist.len(), live_len, "the live list is untouched");
     assert!(a.audio.playing_index().is_some(), "playback continues");
-    assert!(a.dirty, "browsing edits still count as unsaved work");
+    assert!(
+        !a.dirty,
+        "the edit autosaved: a playlist that exists on disk is never 'unsaved'"
+    );
+    let on_disk = a.store.load("other").unwrap();
+    assert_eq!(
+        on_disk.len(),
+        3,
+        "the browsed edit persisted straight to its file"
+    );
 }
 
 // ------------------------------------------------------------------ mouse
@@ -925,5 +934,513 @@ fn playing_a_track_fills_the_header_stats() {
     assert!(
         a.playlist.tracks[0].file_size.is_some(),
         "play should learn the size of tracks the playlist never carried"
+    );
+}
+
+// ------------------------------------------------------------------ sessions
+
+/// A saved playlist of two real, decodable tracks, ready for session tests.
+fn session_fixture(tag: &str) -> (PathBuf, music_player::storage::Store) {
+    let dir = fixture(tag);
+    let cfg = dir.join("cfg");
+    let store = music_player::storage::Store::open_at(&cfg).unwrap();
+    let mut pl = music_player::playlist::Playlist::new("Road Trip");
+    for i in 0..2 {
+        let wav = dir.join(format!("song{i}.wav"));
+        helpers::write_wav(&wav, 4.0);
+        pl.add(music_player::track::Track::new(wav));
+    }
+    store.save(&pl).unwrap();
+    (dir, store)
+}
+
+#[test]
+fn session_roundtrip_resumes_the_same_track_and_modes() {
+    let _serial = helpers::audio_lock();
+    let (dir, store) = session_fixture("session-save");
+    let session_path = music_player::session::path_for(store.dir());
+    assert_eq!(
+        session_path.parent(),
+        Some(dir.as_path()),
+        "the session must live next to the playlists dir, never inside it"
+    );
+
+    let mut a = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        42,
+        false,
+        4,
+        10,
+    );
+    a.open_playlist("Road Trip");
+    a.set_volume(0.4);
+    a.set_repeat(RepeatMode::All);
+    a.track_state.select(Some(1));
+    a.play_selected();
+    assert!(
+        a.audio.playing_index().is_some(),
+        "playback should have started"
+    );
+
+    let s = a.session();
+    assert_eq!(s.playlist.as_deref(), Some("Road Trip"));
+    assert_eq!(s.track_index, Some(1));
+    assert!(s.was_playing);
+    music_player::session::save(&session_path, &s);
+
+    // A fresh App, exactly like relaunching the binary.
+    let mut b = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        42,
+        false,
+        4,
+        10,
+    );
+    let loaded = music_player::session::load(&session_path).expect("session saved");
+    b.restore_session(&loaded);
+
+    assert_eq!(b.active, "Road Trip");
+    assert_eq!(b.current_index(), Some(1), "resume on the same track");
+    assert!(b.audio.playing_index().is_some());
+    assert!(
+        !b.audio.is_paused(),
+        "a session that was playing keeps playing"
+    );
+    assert!((b.volume - 0.4).abs() < 1e-6, "volume survives the restart");
+    assert_eq!(b.repeat, RepeatMode::All);
+}
+
+#[test]
+fn session_saved_while_paused_restores_paused() {
+    let _serial = helpers::audio_lock();
+    let (dir, store) = session_fixture("session-paused");
+    let session_path = music_player::session::path_for(store.dir());
+
+    let mut a = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        42,
+        false,
+        4,
+        10,
+    );
+    a.open_playlist("Road Trip");
+    a.track_state.select(Some(0));
+    a.play_selected();
+    a.pause();
+    assert!(!a.session().was_playing);
+    music_player::session::save(&session_path, &a.session());
+
+    let mut b = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        42,
+        false,
+        4,
+        10,
+    );
+    b.restore_session(&music_player::session::load(&session_path).unwrap());
+    assert_eq!(b.current_index(), Some(0));
+    assert!(
+        b.audio.is_paused(),
+        "reopening a paused session must not blast the room"
+    );
+}
+
+#[test]
+fn session_for_a_deleted_playlist_degrades_to_an_empty_start() {
+    let (_dir, store) = session_fixture("session-gone");
+    let mut b = App::new(
+        music_player::storage::Store::open_at(store.dir()).unwrap(),
+        42,
+        false,
+        4,
+        10,
+    );
+    let s = music_player::session::Session {
+        playlist: Some("Ghost".into()),
+        track_index: Some(3),
+        ..Default::default()
+    };
+    b.restore_session(&s);
+    assert!(b.playlist.is_empty(), "no panic, just nothing to resume");
+
+    // And a session pointing at a track that was removed from the playlist.
+    let s = music_player::session::Session {
+        playlist: Some("Road Trip".into()),
+        track_index: Some(99),
+        ..Default::default()
+    };
+    b.restore_session(&s);
+    assert_eq!(b.active, "Road Trip", "the playlist still opens");
+    assert!(
+        b.audio.playing_index().is_none(),
+        "but nothing starts playing on its own"
+    );
+}
+
+#[test]
+fn escape_quits_when_nothing_is_open() {
+    let mut a = loaded("esc-quit");
+    assert!(!a.quit);
+    a.on_key(key(KeyCode::Esc));
+    assert!(a.quit, "esc with nothing pending quits, like q");
+}
+
+#[test]
+fn escape_closes_the_help_overlay_before_quitting() {
+    let mut a = loaded("esc-help");
+    a.help = true;
+    a.on_key(key(KeyCode::Esc));
+    assert!(!a.help, "first esc closes the help overlay");
+    assert!(!a.quit, "...and does not quit");
+    a.on_key(key(KeyCode::Esc));
+    assert!(a.quit, "a second esc quits");
+}
+
+#[test]
+fn escape_respects_the_unsaved_changes_guard() {
+    let mut a = loaded("esc-dirty");
+    a.dirty = true;
+    a.on_key(key(KeyCode::Esc));
+    assert!(!a.quit, "unsaved edits must survive a stray esc");
+    assert!(a.error.is_some(), "and the user is told why");
+}
+
+// ------------------------------------------------------------------ context menu
+
+use music_player::app::MenuKind;
+
+#[test]
+fn m_opens_the_menu_and_remove_deletes_the_track() {
+    let mut a = loaded("menu-remove");
+    a.track_state.select(Some(0));
+    a.on_key(key(KeyCode::Char('m')));
+    let m = a.menu.as_ref().expect("menu open");
+    assert_eq!(m.kind, MenuKind::Root);
+    assert_eq!(m.track, 0);
+    assert!(m.live);
+    a.on_key(key(KeyCode::Enter)); // "Remove from playlist"
+    assert!(a.menu.is_none());
+    assert_eq!(a.playlist.len(), 2);
+    assert!(a.dirty, "removal marks the playlist unsaved");
+}
+
+#[test]
+fn context_menu_copies_a_track_into_another_playlist() {
+    let dir = fixture("menu-addto");
+    let mut a = app_in(&dir, 2);
+    // A second, empty playlist to copy into.
+    let other = music_player::playlist::Playlist::new("Other");
+    a.store.save(&other).unwrap();
+    a.refresh_playlists();
+
+    a.track_state.select(Some(1));
+    a.on_key(key(KeyCode::Char('m')));
+    a.on_key(key(KeyCode::Down)); // "Add to playlist  ›"
+    a.on_key(key(KeyCode::Enter)); // open the submenu
+    assert_eq!(a.menu.as_ref().unwrap().kind, MenuKind::AddTo);
+    a.on_key(key(KeyCode::Enter)); // the only candidate: "Other"
+    assert!(a.menu.is_none());
+
+    let pl = a.store.load("Other").unwrap();
+    assert_eq!(pl.len(), 1);
+    assert_eq!(pl.tracks[0].path, a.playlist.tracks[1].path);
+    assert_eq!(a.playlist.len(), 2, "the source playlist is untouched");
+}
+
+#[test]
+fn escape_walks_back_out_of_the_context_menu() {
+    let mut a = loaded("menu-esc");
+    // The submenu needs somewhere to go: a second saved playlist.
+    let other = music_player::playlist::Playlist::new("Second");
+    a.store.save(&other).unwrap();
+    a.refresh_playlists();
+    a.track_state.select(Some(0));
+    a.on_key(key(KeyCode::Char('m')));
+    a.on_key(key(KeyCode::Down));
+    a.on_key(key(KeyCode::Enter)); // submenu
+    assert_eq!(a.menu.as_ref().unwrap().kind, MenuKind::AddTo);
+    a.on_key(key(KeyCode::Esc)); // back to the root
+    assert_eq!(a.menu.as_ref().unwrap().kind, MenuKind::Root);
+    a.on_key(key(KeyCode::Esc)); // closed
+    assert!(a.menu.is_none());
+}
+
+#[test]
+fn right_click_opens_and_the_mouse_can_use_the_menu() {
+    let mut a = loaded("menu-mouse");
+    draw_hits(&mut a);
+    let right = mouse(
+        crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
+        50,
+        6,
+    );
+    assert!(a.on_mouse(right));
+    let m = a
+        .menu
+        .as_ref()
+        .expect("right-click on a row opens the menu");
+    assert_eq!(m.track, 1, "the clicked row, not the old selection");
+    assert_eq!(a.track_state.selected(), Some(1));
+
+    // A redraw registers the popup's hit rects; clicking its first entry
+    // ("Remove from playlist") removes the track.
+    draw_hits(&mut a);
+    assert!(a.on_mouse(click(52, 8)));
+    assert!(a.menu.is_none(), "activating an entry closes the menu");
+    assert_eq!(a.playlist.len(), 2);
+
+    // And a left click anywhere else just closes it.
+    a.track_state.select(Some(0));
+    draw_hits(&mut a);
+    a.on_mouse(mouse(
+        crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
+        50,
+        5,
+    ));
+    assert!(a.menu.is_some());
+    assert!(a.on_mouse(click(50, 15)));
+    assert!(a.menu.is_none(), "clicking outside closes the menu");
+}
+
+#[test]
+fn while_browsing_another_playlist_the_playing_one_is_an_add_target() {
+    // Regression: with "Test" live and "Other" browsed, the context menu on
+    // an "Other" track used to filter out *both* names, leaving "Test" - the
+    // most likely destination - missing from the submenu.
+    let dir = fixture("menu-browse");
+    let mut a = app_in(&dir, 2);
+    a.playlist.name = "Test".into();
+    a.active = "Test".into();
+    a.store.save(&a.playlist.clone()).unwrap();
+    let mut other = music_player::playlist::Playlist::new("Other");
+    let wav = dir.join("o.wav");
+    helpers::write_wav(&wav, 1.0);
+    other.add(music_player::track::Track::new(wav));
+    a.store.save(&other).unwrap();
+    a.refresh_playlists();
+
+    a.browse_playlist("Other");
+    assert!(a.browsing());
+
+    // The menu belongs to the browsed track: the source ("Other") is not a
+    // target, but the playing one ("Test") must be.
+    a.track_state.select(Some(0));
+    a.on_key(key(KeyCode::Char('m')));
+    a.on_key(key(KeyCode::Down));
+    a.on_key(key(KeyCode::Enter)); // open the submenu
+    assert_eq!(a.menu.as_ref().unwrap().kind, MenuKind::AddTo);
+
+    let names = a.add_to_candidates(false);
+    assert!(
+        names.contains(&"Test".to_string()),
+        "the live playlist stays a valid target while browsing"
+    );
+    assert!(
+        !names.contains(&"Other".to_string()),
+        "the source playlist is filtered out"
+    );
+
+    a.on_key(key(KeyCode::Enter)); // copy the browsed track into "Test"
+    assert!(a.menu.is_none());
+    let pl = a.store.load("Test").unwrap();
+    assert_eq!(pl.len(), 3, "the track was copied into the live playlist");
+    assert_eq!(
+        a.playlist.len(),
+        3,
+        "the in-memory live list grew too, so Now Playing shows it"
+    );
+}
+
+#[test]
+fn the_add_to_command_copies_the_browsed_track_not_the_live_one() {
+    // Same browse/live mix-up as the context menu, on the command line:
+    // while browsing, the selection indexes the browsed copy.
+    let dir = fixture("addto-browse");
+    let mut a = app_in(&dir, 2);
+    let mut other = music_player::playlist::Playlist::new("Other");
+    let wav = dir.join("o.wav");
+    helpers::write_wav(&wav, 1.0);
+    other.add(music_player::track::Track::new(wav.clone()));
+    a.store.save(&other).unwrap();
+    // :add-to copies into an existing playlist.
+    let dest = music_player::playlist::Playlist::new("Dest");
+    a.store.save(&dest).unwrap();
+    a.refresh_playlists();
+
+    a.browse_playlist("Other");
+    a.track_state.select(Some(0));
+    a.run_command(":add-to Dest");
+
+    let pl = a.store.load("Dest").unwrap();
+    assert_eq!(pl.len(), 1);
+    assert_eq!(
+        pl.tracks[0].path, wav,
+        "the browsed track was copied, not the live one at the same index"
+    );
+}
+
+#[test]
+fn edits_to_a_saved_playlist_persist_immediately() {
+    // Autosave: a playlist that exists on disk never shows the unsaved flag,
+    // and every edit lands in its file without :save.
+    let dir = fixture("autosave");
+    let mut a = app_in(&dir, 3);
+    a.playlist.name = "Auto".into();
+    a.active = "Auto".into();
+    a.store.save(&a.playlist.clone()).unwrap();
+    a.refresh_playlists();
+
+    a.track_state.select(Some(0));
+    a.remove_track(0, true);
+    assert!(!a.dirty, "a saved playlist is never 'unsaved'");
+    assert_eq!(a.store.load("Auto").unwrap().len(), 2, "removal persisted");
+
+    a.track_state.select(Some(0));
+    a.move_selected(1, false);
+    let on_disk = a.store.load("Auto").unwrap();
+    assert_eq!(on_disk.len(), a.playlist.len());
+    assert_eq!(
+        on_disk.tracks[0].path, a.playlist.tracks[0].path,
+        "the file mirrors the live list after a move"
+    );
+
+    a.run_command(":sort");
+    assert_eq!(
+        a.store.load("Auto").unwrap().len(),
+        a.playlist.len(),
+        "sorting persisted too"
+    );
+    assert!(!a.dirty);
+}
+
+#[test]
+fn a_fresh_playlist_still_needs_a_name_before_it_persists() {
+    // The unsaved marker only survives for playlists with no file yet: a
+    // fresh scan has nowhere to autosave to until :save names it.
+    let mut a = app("fresh", 2);
+    assert!(a.active.is_empty() || !a.store.exists(&a.active));
+    a.track_state.select(Some(0));
+    a.remove_track(0, true);
+    assert!(a.dirty, "nothing on disk yet: the unsaved marker stays");
+}
+
+#[test]
+fn the_playlists_tab_counts_follow_edits() {
+    // Regression: autosave wrote the file but left the Playlists tab's cached
+    // (count, duration) stale.
+    let dir = fixture("meta-follow");
+    let mut a = app_in(&dir, 3);
+    a.playlist.name = "Meta".into();
+    a.active = "Meta".into();
+    a.store.save(&a.playlist.clone()).unwrap();
+    a.refresh_playlists();
+    let count = |a: &App| {
+        a.playlist_meta
+            .iter()
+            .find(|(n, _, _)| n == "Meta")
+            .map(|(_, c, _)| *c)
+            .expect("Meta cached")
+    };
+    assert_eq!(count(&a), 3);
+
+    a.track_state.select(Some(0));
+    a.remove_track(0, true);
+    assert_eq!(count(&a), 2, "the count follows a removal");
+
+    a.run_command(":clear tracks");
+    assert_eq!(count(&a), 0, "...and a clear");
+    assert!(!a.dirty);
+}
+
+fn right_click(col: u16, row: u16) -> crossterm::event::MouseEvent {
+    mouse(
+        crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
+        col,
+        row,
+    )
+}
+
+fn find_hit(a: &App, want: fn(&Hit) -> bool) -> Option<(u16, u16)> {
+    for y in 0..24u16 {
+        for x in 0..100u16 {
+            if a.hits.at(x, y).is_some_and(|(_, h)| want(&h)) {
+                return Some((x, y));
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn right_clicking_the_header_opens_the_column_menu_and_toggles() {
+    let dir = fixture("cols-menu");
+    let mut a = app_in(&dir, 3);
+    draw_hits(&mut a);
+
+    let (x, y) = find_hit(&a, |h| matches!(h, Hit::Header)).expect("header is a hit target");
+    assert!(a.on_mouse(right_click(x, y)));
+    assert_eq!(
+        a.menu.as_ref().unwrap().kind,
+        music_player::app::MenuKind::Cols
+    );
+
+    // Entry 5 is YEAR (order: #, TITLE, ARTIST, LENGTH, FORMAT, YEAR, ALBUM).
+    draw_hits(&mut a);
+    let (xx, yy) = find_hit(&a, |h| matches!(h, Hit::MenuEntry(5))).expect("YEAR entry");
+    a.on_mouse(right_click(xx, yy));
+    assert!(a.cols.year, "clicking YEAR shows the column");
+    assert_eq!(
+        a.menu.as_ref().unwrap().kind,
+        music_player::app::MenuKind::Cols,
+        "the menu stays open so more columns can be set"
+    );
+
+    // Toggle it back off.
+    draw_hits(&mut a);
+    let (xx, yy) = find_hit(&a, |h| matches!(h, Hit::MenuEntry(5))).expect("YEAR entry");
+    a.on_mouse(right_click(xx, yy));
+    assert!(!a.cols.year);
+}
+
+#[test]
+fn the_column_choice_survives_a_restart() {
+    let dir = fixture("cols-session");
+    let mut a = app_in(&dir, 2);
+    a.cols.year = true;
+    a.cols.album = true;
+    let path = music_player::session::path_for(&dir.join("cfg"));
+    music_player::session::save(&path, &a.session());
+
+    let mut b = app_in(&dir, 2);
+    assert!(!b.cols.year, "a fresh app starts on the default columns");
+    b.restore_session(&music_player::session::load(&path).unwrap());
+    assert!(
+        b.cols.year && b.cols.album,
+        "the choice comes back with the session"
+    );
+    assert!(!b.cols.format, "untouched columns stay at their default");
+}
+
+#[test]
+fn shuffle_round_trip_keeps_the_track_actually_playing() {
+    let mut a = app("shuffle-round-trip", 11);
+    a.queue.jump_to(0);
+    a.audio.set_playing_index(0);
+    // Shuffle on, then change song - the reported sequence.
+    a.toggle_shuffle();
+    a.next_track();
+    let mid = a.current_index().unwrap();
+    // Off and on again must leave the *same* track as current.
+    a.toggle_shuffle();
+    assert_eq!(
+        a.current_index(),
+        Some(mid),
+        "shuffle off changed the current track"
+    );
+    a.toggle_shuffle();
+    assert_eq!(
+        a.current_index(),
+        Some(mid),
+        "shuffle on again changed the current track"
     );
 }
