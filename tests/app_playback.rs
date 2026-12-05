@@ -1067,3 +1067,31 @@ fn session_for_a_deleted_playlist_degrades_to_an_empty_start() {
         "but nothing starts playing on its own"
     );
 }
+
+#[test]
+fn escape_quits_when_nothing_is_open() {
+    let mut a = loaded("esc-quit");
+    assert!(!a.quit);
+    a.on_key(key(KeyCode::Esc));
+    assert!(a.quit, "esc with nothing pending quits, like q");
+}
+
+#[test]
+fn escape_closes_the_help_overlay_before_quitting() {
+    let mut a = loaded("esc-help");
+    a.help = true;
+    a.on_key(key(KeyCode::Esc));
+    assert!(!a.help, "first esc closes the help overlay");
+    assert!(!a.quit, "...and does not quit");
+    a.on_key(key(KeyCode::Esc));
+    assert!(a.quit, "a second esc quits");
+}
+
+#[test]
+fn escape_respects_the_unsaved_changes_guard() {
+    let mut a = loaded("esc-dirty");
+    a.dirty = true;
+    a.on_key(key(KeyCode::Esc));
+    assert!(!a.quit, "unsaved edits must survive a stray esc");
+    assert!(a.error.is_some(), "and the user is told why");
+}

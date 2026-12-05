@@ -1066,7 +1066,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         String::new()
     } else {
         format!(
-            " {} {} space next/prev . , shuffle S repeat r vol +/- tab :help quit q",
+            " {} {} space next/prev . , shuffle S repeat r vol +/- tab :help quit q/esc",
             PLAY, PAUSE
         )
     };
@@ -1211,7 +1211,7 @@ fn help_lines() -> Vec<Line<'static>> {
         (":probe", "read durations and tags for tracks missing them"),
         (":paths on|off", "show file names instead of tags"),
         (":seed N", "shuffle seed"),
-        ("q", "quit (asks first if there are unsaved changes)"),
+        ("q / esc", "quit (asks first if there are unsaved changes)"),
         (":help | :quit [--force]", "help / exit"),
     ];
     rows.iter()

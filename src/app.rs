@@ -1142,6 +1142,18 @@ impl App {
         self.status = "Stopped".into();
     }
 
+    /// q / Esc: quit, but never silently throw away unsaved playlist edits.
+    fn request_quit(&mut self) {
+        // Same guard as :quit - losing an hour of editing by tapping one
+        // key is the worst possible surprise.
+        if self.dirty {
+            self.error =
+                Some("unsaved playlist changes - press :save first, or :quit --force".into());
+        } else {
+            self.quit = true;
+        }
+    }
+
     // ------------------------------------------------------------- session
 
     /// Snapshot of everything needed to resume this playback later.
@@ -1633,7 +1645,13 @@ impl App {
                 return;
             }
             KeyCode::Esc => {
-                self.help = false;
+                // Esc closes what is open first - help, a browsed playlist, a
+                // filter - and only quits when there is nothing left to close,
+                // under the same guard as q.
+                if self.help {
+                    self.help = false;
+                    return;
+                }
                 self.error = None;
                 if self.browse.is_some() {
                     // Leave the browsed copy; Tracks goes back to the live list.
@@ -1647,7 +1665,9 @@ impl App {
                     self.filter.clear();
                     self.rebuild_rows();
                     self.status = "Filter cleared".into();
+                    return;
                 }
+                self.request_quit();
                 return;
             }
             KeyCode::Tab | KeyCode::BackTab => {
@@ -1685,15 +1705,7 @@ impl App {
                 return;
             }
             KeyCode::Char('q') => {
-                // Same guard as :quit - losing an hour of editing by tapping one
-                // key is the worst possible surprise.
-                if self.dirty {
-                    self.error = Some(
-                        "unsaved playlist changes - press :save first, or :quit --force".into(),
-                    );
-                } else {
-                    self.quit = true;
-                }
+                self.request_quit();
                 return;
             }
             KeyCode::Char('S') => {

@@ -95,7 +95,7 @@ Press `?` in the app at any time for the full overlay.
 | `/text` | filter (`esc` clears) |
 | `u` / `d` · `x` | move / remove the selected track |
 | `enter` | open a playlist · play a track |
-| `q` | quit (asks first if you have unsaved edits) |
+| `q` / `esc` | quit (asks first if you have unsaved edits) |
 | `ctrl-c` | quit immediately |
 
 The mouse works too: click to select, double-click to play or open,
