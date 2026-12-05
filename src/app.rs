@@ -764,10 +764,16 @@ impl App {
             self.error = Some("no track selected".into());
             return;
         };
-        let Some(track) = self.playlist.tracks.get(idx) else {
-            return;
+        // The selection indexes whatever the Tracks tab shows: while browsing,
+        // that is the browsed copy, not the live playlist.
+        let track = if self.browsing() {
+            self.browse
+                .as_ref()
+                .and_then(|b| b.tracks.get(idx).cloned())
+        } else {
+            self.playlist.tracks.get(idx).cloned()
         };
-        let track = track.clone();
+        let Some(track) = track else { return };
         match self.store.load(playlist) {
             Ok(mut pl) => {
                 if pl.add(track) {
@@ -788,13 +794,19 @@ impl App {
     }
 
     /// Every saved playlist the context menu can offer as an "add to" target:
-    /// all of them except the one currently live (and the browsed copy, when
-    /// the menu belongs to it).
-    pub fn add_to_candidates(&self) -> Vec<String> {
-        let browsed = self.browse.as_ref().map(|b| b.name.clone());
+    /// all of them except the playlist the menu's track comes from. While a
+    /// browsed copy is open, the *live* playlist stays a valid target (the
+    /// common case: "copy this into what is playing"), so only the browsed
+    /// source is filtered out - and vice versa.
+    pub fn add_to_candidates(&self, live: bool) -> Vec<String> {
+        let source = if live {
+            Some(self.active.clone())
+        } else {
+            self.browse.as_ref().map(|b| b.name.clone())
+        };
         self.playlist_names
             .iter()
-            .filter(|n| **n != self.active && browsed.as_deref() != Some(n.as_str()))
+            .filter(|n| source.as_deref() != Some(n.as_str()))
             .cloned()
             .collect()
     }
@@ -889,8 +901,9 @@ impl App {
             }) => 2,
             Some(Menu {
                 kind: MenuKind::AddTo,
+                live,
                 ..
-            }) => self.add_to_candidates().len().max(1),
+            }) => self.add_to_candidates(live).len().max(1),
             None => 0,
         }
     }
@@ -907,7 +920,7 @@ impl App {
                     self.remove_track(menu.track, menu.live);
                 }
                 _ => {
-                    if self.add_to_candidates().is_empty() {
+                    if self.add_to_candidates(menu.live).is_empty() {
                         self.status = "no other playlists yet - :new <name>".into();
                     } else {
                         let m = self.menu.as_mut().expect("menu open");
@@ -917,7 +930,7 @@ impl App {
                 }
             },
             MenuKind::AddTo => {
-                let names = self.add_to_candidates();
+                let names = self.add_to_candidates(menu.live);
                 if let Some(name) = names.get(sel).cloned() {
                     self.menu = None;
                     self.copy_track_to(menu.track, menu.live, &name);

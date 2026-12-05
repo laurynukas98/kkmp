@@ -1152,7 +1152,7 @@ fn draw_context_menu(f: &mut Frame, app: &App, menu: &Menu, area: Rect, hits: &m
             " track ",
         ),
         MenuKind::AddTo => {
-            let mut names = app.add_to_candidates();
+            let mut names = app.add_to_candidates(menu.live);
             if names.is_empty() {
                 names.push("(no other playlists)".to_string());
             }

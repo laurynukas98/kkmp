@@ -1192,3 +1192,76 @@ fn right_click_opens_and_the_mouse_can_use_the_menu() {
     assert!(a.on_mouse(click(50, 15)));
     assert!(a.menu.is_none(), "clicking outside closes the menu");
 }
+
+#[test]
+fn while_browsing_another_playlist_the_playing_one_is_an_add_target() {
+    // Regression: with "Test" live and "Other" browsed, the context menu on
+    // an "Other" track used to filter out *both* names, leaving "Test" - the
+    // most likely destination - missing from the submenu.
+    let dir = fixture("menu-browse");
+    let mut a = app_in(&dir, 2);
+    a.playlist.name = "Test".into();
+    a.active = "Test".into();
+    a.store.save(&a.playlist.clone()).unwrap();
+    let mut other = music_player::playlist::Playlist::new("Other");
+    let wav = dir.join("o.wav");
+    helpers::write_wav(&wav, 1.0);
+    other.add(music_player::track::Track::new(wav));
+    a.store.save(&other).unwrap();
+    a.refresh_playlists();
+
+    a.browse_playlist("Other");
+    assert!(a.browsing());
+
+    // The menu belongs to the browsed track: the source ("Other") is not a
+    // target, but the playing one ("Test") must be.
+    a.track_state.select(Some(0));
+    a.on_key(key(KeyCode::Char('m')));
+    a.on_key(key(KeyCode::Down));
+    a.on_key(key(KeyCode::Enter)); // open the submenu
+    assert_eq!(a.menu.as_ref().unwrap().kind, MenuKind::AddTo);
+
+    let names = a.add_to_candidates(false);
+    assert!(
+        names.contains(&"Test".to_string()),
+        "the live playlist stays a valid target while browsing"
+    );
+    assert!(
+        !names.contains(&"Other".to_string()),
+        "the source playlist is filtered out"
+    );
+
+    a.on_key(key(KeyCode::Enter)); // copy the browsed track into "Test"
+    assert!(a.menu.is_none());
+    let pl = a.store.load("Test").unwrap();
+    assert_eq!(pl.len(), 3, "the track was copied into the live playlist");
+    assert_eq!(a.playlist.len(), 2, "the in-memory live list is untouched");
+}
+
+#[test]
+fn the_add_to_command_copies_the_browsed_track_not_the_live_one() {
+    // Same browse/live mix-up as the context menu, on the command line:
+    // while browsing, the selection indexes the browsed copy.
+    let dir = fixture("addto-browse");
+    let mut a = app_in(&dir, 2);
+    let mut other = music_player::playlist::Playlist::new("Other");
+    let wav = dir.join("o.wav");
+    helpers::write_wav(&wav, 1.0);
+    other.add(music_player::track::Track::new(wav.clone()));
+    a.store.save(&other).unwrap();
+    // :add-to copies into an existing playlist.
+    let dest = music_player::playlist::Playlist::new("Dest");
+    a.store.save(&dest).unwrap();
+    a.refresh_playlists();
+
+    a.browse_playlist("Other");
+    a.track_state.select(Some(0));
+    a.run_command(":add-to Dest");
+
+    let pl = a.store.load("Dest").unwrap();
+    assert_eq!(pl.len(), 1);
+    assert_eq!(
+        pl.tracks[0].path, wav,
+        "the browsed track was copied, not the live one at the same index"
+    );
+}
