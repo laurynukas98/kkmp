@@ -12,7 +12,8 @@ repeat it — all inside your terminal. One Rust binary, no server, no browser.
 as plain JSON · recursive folder scan with tags and durations · filtering ·
 playlist editing (reorder, remove, rename, add-to) · shuffle with a seed ·
 repeat off/all/one · volume & mute · clickable seek bar · cover-art backdrop ·
-mouse support · zip/rar archives play without extracting.
+mouse support · zip/rar archives play without extracting · resumes where you
+left off.
 
 **Formats:** whatever symphonia decodes — mp3, m4a/aac, flac, ogg, wav, and more.
 Broken files are reported and skipped, never fatal.
@@ -164,6 +165,13 @@ it.
 **Window title** — the terminal tab/window title follows the playing track:
 `Artist - Title`, or just the title when there is no artist tag, and `kkmp`
 when nothing is loaded.
+
+**Resume** — kkmp remembers where it stopped: playlist, track, position,
+volume, shuffle, repeat and play/pause state, saved to
+`~/.config/kkmp/session.json` while it runs and on exit. Relaunch `kkmp` with
+no arguments and it picks up right there (paused sessions come back paused).
+Explicit `--load` / folder arguments always win over the saved session; the
+file is best-effort, so a corrupted one just means a fresh start.
 
 ## License
 

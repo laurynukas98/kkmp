@@ -11,6 +11,7 @@ use crate::cover::Cover;
 use crate::playlist::{Playlist, RepeatMode};
 use crate::queue::{Queue, Step};
 use crate::scanner::{self, suggest_playlist_name};
+use crate::session::{self, Session};
 use crate::storage::Store;
 use crate::track::Track;
 use crate::ui::{Hit, HitMap};
@@ -1141,6 +1142,72 @@ impl App {
         self.status = "Stopped".into();
     }
 
+    // ------------------------------------------------------------- session
+
+    /// Snapshot of everything needed to resume this playback later.
+    pub fn session(&self) -> Session {
+        Session {
+            playlist: if self.playlist.is_empty() {
+                None
+            } else {
+                Some(self.active.clone())
+            },
+            track_index: self.current_index(),
+            position_ms: self.audio.position().as_millis() as u64,
+            was_playing: self.audio.playing_index().is_some() && !self.audio.is_paused(),
+            volume: self.volume,
+            muted: self.muted_from.is_some(),
+            shuffle: self.queue.shuffle_enabled(),
+            shuffle_seed: self.queue.seed(),
+            repeat: self.repeat,
+        }
+    }
+
+    /// Pick up a saved session: reopen the playlist, put the queue back on the
+    /// same track and position, and restore the mixer and play modes. Anything
+    /// that no longer exists (deleted playlist, removed track) degrades
+    /// gracefully - at worst the app simply starts empty.
+    pub fn restore_session(&mut self, s: &Session) {
+        let Some(name) = s.playlist.clone() else {
+            return;
+        };
+        if !self.store.exists(&name) {
+            return;
+        }
+        // Mixer and modes first: open_playlist() below must not clobber them.
+        self.set_volume(s.volume);
+        if s.muted && self.muted_from.is_none() {
+            self.toggle_mute();
+        }
+        self.set_repeat(s.repeat);
+        // Same seed, same shuffle order as the last run.
+        self.queue.reseed(s.shuffle_seed);
+        self.set_shuffle(s.shuffle);
+
+        self.open_playlist(&name);
+        let idx = match s.track_index {
+            Some(i) if i < self.playlist.len() => Some(i),
+            _ => None,
+        };
+        if let Some(i) = idx {
+            if self.queue.jump_to(i).is_some() {
+                self.start_current(|app| app.queue.current());
+                if s.position_ms > 0 {
+                    self.audio.seek(Duration::from_millis(s.position_ms));
+                }
+                if !s.was_playing {
+                    // Restore paused: reopening must not blast the room.
+                    self.audio.pause();
+                    self.status = format!("Resumed {name} - space to play");
+                } else {
+                    self.status = format!("Resumed {name}");
+                }
+                return;
+            }
+        }
+        self.status = format!("Resumed {name} (previous track is gone)");
+    }
+
     /// User pressed "next": always advances, wrapping at the end.
     pub fn next_track(&mut self) {
         if self.playlist.is_empty() {
@@ -1387,6 +1454,12 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
     // Window title follows the playing track; only repaint when it changes so
     // terminals are not spammed with escape sequences every frame.
     let mut last_title = String::new();
+    // The session is saved every few seconds while anything changes, and once
+    // more on the way out, so even an abrupt terminal close loses at most a
+    // few seconds of position.
+    let session_path = session::path_for(app.store.dir());
+    let mut last_saved: Option<Session> = None;
+    let mut last_save = std::time::Instant::now();
     let result = (|| -> std::result::Result<(), crate::error::Error> {
         let mut last_draw = std::time::Instant::now();
         let mut need_draw = true;
@@ -1415,9 +1488,21 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
                 last_title = title;
             }
             app.tick();
+            if last_save.elapsed() >= Duration::from_secs(5) {
+                let s = app.session();
+                if Some(&s) != last_saved.as_ref() {
+                    session::save(&session_path, &s);
+                    last_saved = Some(s);
+                }
+                last_save = std::time::Instant::now();
+            }
         }
         Ok(())
     })();
+
+    // Final save, unconditionally: the quit key may have changed things in
+    // the last few seconds since the periodic one.
+    session::save(&session_path, &app.session());
 
     disable_raw_mode().ok();
     execute!(std::io::stdout(), DisableMouseCapture).ok();

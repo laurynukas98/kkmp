@@ -8,6 +8,7 @@ pub mod error;
 pub mod playlist;
 pub mod queue;
 pub mod scanner;
+pub mod session;
 pub mod storage;
 pub mod track;
 pub mod ui;

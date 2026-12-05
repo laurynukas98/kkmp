@@ -927,3 +927,143 @@ fn playing_a_track_fills_the_header_stats() {
         "play should learn the size of tracks the playlist never carried"
     );
 }
+
+// ------------------------------------------------------------------ sessions
+
+/// A saved playlist of two real, decodable tracks, ready for session tests.
+fn session_fixture(tag: &str) -> (PathBuf, music_player::storage::Store) {
+    let dir = fixture(tag);
+    let cfg = dir.join("cfg");
+    let store = music_player::storage::Store::open_at(&cfg).unwrap();
+    let mut pl = music_player::playlist::Playlist::new("Road Trip");
+    for i in 0..2 {
+        let wav = dir.join(format!("song{i}.wav"));
+        helpers::write_wav(&wav, 4.0);
+        pl.add(music_player::track::Track::new(wav));
+    }
+    store.save(&pl).unwrap();
+    (dir, store)
+}
+
+#[test]
+fn session_roundtrip_resumes_the_same_track_and_modes() {
+    let _serial = helpers::audio_lock();
+    let (dir, store) = session_fixture("session-save");
+    let session_path = music_player::session::path_for(store.dir());
+    assert_eq!(
+        session_path.parent(),
+        Some(dir.as_path()),
+        "the session must live next to the playlists dir, never inside it"
+    );
+
+    let mut a = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        42,
+        false,
+        4,
+        10,
+    );
+    a.open_playlist("Road Trip");
+    a.set_volume(0.4);
+    a.set_repeat(RepeatMode::All);
+    a.track_state.select(Some(1));
+    a.play_selected();
+    assert!(
+        a.audio.playing_index().is_some(),
+        "playback should have started"
+    );
+
+    let s = a.session();
+    assert_eq!(s.playlist.as_deref(), Some("Road Trip"));
+    assert_eq!(s.track_index, Some(1));
+    assert!(s.was_playing);
+    music_player::session::save(&session_path, &s);
+
+    // A fresh App, exactly like relaunching the binary.
+    let mut b = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        42,
+        false,
+        4,
+        10,
+    );
+    let loaded = music_player::session::load(&session_path).expect("session saved");
+    b.restore_session(&loaded);
+
+    assert_eq!(b.active, "Road Trip");
+    assert_eq!(b.current_index(), Some(1), "resume on the same track");
+    assert!(b.audio.playing_index().is_some());
+    assert!(
+        !b.audio.is_paused(),
+        "a session that was playing keeps playing"
+    );
+    assert!((b.volume - 0.4).abs() < 1e-6, "volume survives the restart");
+    assert_eq!(b.repeat, RepeatMode::All);
+}
+
+#[test]
+fn session_saved_while_paused_restores_paused() {
+    let _serial = helpers::audio_lock();
+    let (dir, store) = session_fixture("session-paused");
+    let session_path = music_player::session::path_for(store.dir());
+
+    let mut a = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        42,
+        false,
+        4,
+        10,
+    );
+    a.open_playlist("Road Trip");
+    a.track_state.select(Some(0));
+    a.play_selected();
+    a.pause();
+    assert!(!a.session().was_playing);
+    music_player::session::save(&session_path, &a.session());
+
+    let mut b = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        42,
+        false,
+        4,
+        10,
+    );
+    b.restore_session(&music_player::session::load(&session_path).unwrap());
+    assert_eq!(b.current_index(), Some(0));
+    assert!(
+        b.audio.is_paused(),
+        "reopening a paused session must not blast the room"
+    );
+}
+
+#[test]
+fn session_for_a_deleted_playlist_degrades_to_an_empty_start() {
+    let (_dir, store) = session_fixture("session-gone");
+    let mut b = App::new(
+        music_player::storage::Store::open_at(store.dir()).unwrap(),
+        42,
+        false,
+        4,
+        10,
+    );
+    let s = music_player::session::Session {
+        playlist: Some("Ghost".into()),
+        track_index: Some(3),
+        ..Default::default()
+    };
+    b.restore_session(&s);
+    assert!(b.playlist.is_empty(), "no panic, just nothing to resume");
+
+    // And a session pointing at a track that was removed from the playlist.
+    let s = music_player::session::Session {
+        playlist: Some("Road Trip".into()),
+        track_index: Some(99),
+        ..Default::default()
+    };
+    b.restore_session(&s);
+    assert_eq!(b.active, "Road Trip", "the playlist still opens");
+    assert!(
+        b.audio.playing_index().is_none(),
+        "but nothing starts playing on its own"
+    );
+}
