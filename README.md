@@ -185,8 +185,8 @@ against its own recent peak (a few-second memory) rather than in absolute
 levels, and gated by silence: without that, a bass-heavy mix pins the left
 half of the wave for the whole track; with it, every stretch of the wave
 shows how loud that band is right now compared to its recent self.
-The wave wears the cover's dominating colour when art is shown (plain white
-without one), so it belongs to the jacket. It only appears in clear space —
+The wave is drawn in plain white, which reads best against both dark and
+bright jackets. It only appears in clear space —
 if the tab titles or the shuffle/repeat/volume indicators own those cells,
 the wave disappears instead of overlapping them. With no sound device (or
 `KKMP_NO_AUDIO=1`) a synthetic wave keeps it moving.
