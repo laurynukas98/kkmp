@@ -12,7 +12,7 @@ repeat it — all inside your terminal. One Rust binary, no server, no browser.
 as plain JSON · recursive folder scan with tags and durations · filtering ·
 playlist editing (reorder, remove, rename, add-to, right-click context menu) · shuffle with a seed ·
 repeat off/all/one · volume & mute · clickable seek bar · cover-art backdrop ·
-mouse support · zip/rar/7z archives play without extracting · resumes where you
+mouse support · zip/rar/7z archives play without extracting · loading screen for scans, tags and track opens · resumes where you
 left off.
 
 **Formats:** whatever symphonia decodes — mp3, m4a/aac, flac, ogg, wav, and more.

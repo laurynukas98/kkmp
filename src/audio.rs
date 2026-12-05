@@ -64,6 +64,9 @@ struct Shared {
     playing: AtomicUsize,
     position_ms: AtomicU64,
     paused: AtomicBool,
+    /// True while the worker is opening a track (decoding, or decompressing a
+    /// solid 7z entry): the UI paints a loading screen over the silence.
+    loading: AtomicBool,
     audio_dead: AtomicBool,
     volume_permille: AtomicU64,
     audio_error: Mutex<Option<String>>,
@@ -536,6 +539,12 @@ impl Audio {
         self.shared.paused.load(Ordering::SeqCst)
     }
 
+    /// True while the playback worker is opening a track: the UI shows the
+    /// loading screen instead of pretending the audio is already there.
+    pub fn is_loading(&self) -> bool {
+        self.shared.loading.load(Ordering::SeqCst)
+    }
+
     pub fn position(&self) -> Duration {
         if self.simulated {
             let sim = self.sim.lock().unwrap();
@@ -685,6 +694,9 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
                 };
             }
             Phase::Load((path, entry)) => {
+                // From here until the source is appended the track is loading:
+                // a solid 7z entry can take seconds to decompress.
+                shared.loading.store(true, Ordering::SeqCst);
                 match open_decoder(&path, entry.as_deref()) {
                     Some(dec) => {
                         current = Some((path, entry));
@@ -720,6 +732,7 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
                         let _ = events.send(Event::DecodeFailed { path });
                     }
                 }
+                shared.loading.store(false, Ordering::SeqCst);
                 phase = Phase::Idle;
             }
         }
@@ -814,6 +827,7 @@ fn handle_cmd(
             // (see step 3 in `worker`); dropping it here is the primary fix,
             // the `current.is_some()` guard there is the belt-and-braces.
             *pending_seek = None;
+            shared.loading.store(false, Ordering::SeqCst);
             *phase = Phase::Flush { then: None };
             false
         }

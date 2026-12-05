@@ -72,25 +72,18 @@ fn run(opts: Options) -> Result<()> {
     if let Some(name) = &opts.load {
         app.open_playlist(name);
     }
-    if let Some(src) = &opts.source {
-        app.add_folder(src);
-        if let Some(name) = &opts.new_playlist {
-            app.save_playlist(Some(name));
-        } else if app.active.is_empty() {
-            app.error = Some("use --new <name> (or :save <name>) to keep this playlist".into());
-        }
-    }
     if opts.shuffle {
         app.set_shuffle(true);
     }
-    if resumed && !opts.start_paused {
-        // restore_session already picked the track, the position and the
-        // play/pause state - nothing else to do.
-    } else if !opts.start_paused && !app.playlist.is_empty() {
-        app.play_selected();
-    } else if opts.start_paused {
-        app.pause();
-    }
+    // The scan and the play decision both need the terminal first: the scan
+    // runs behind a loading screen, the decision waits for the real playlist.
+    // run_tui does them; main only hands the work over.
+    app.startup = Some(music_player::app::Startup {
+        scan: opts.source.clone(),
+        new_playlist: opts.new_playlist.clone(),
+        resumed,
+        paused: opts.start_paused,
+    });
 
     // Refuse to open a TUI on a non-tty with a clear message instead of a
     // garbled screen.

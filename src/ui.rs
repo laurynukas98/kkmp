@@ -135,6 +135,61 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.confirm_remove.is_some() {
         // The confirm prompt is surfaced through the status line.
     }
+    if let Some(msg) = loading_message(app) {
+        draw_loading(f, &msg);
+    }
+}
+
+/// What the loading overlay should say right now, in priority order: a phase
+/// the app set explicitly, the incremental metadata pass, and the playback
+/// worker opening a track.
+fn loading_message(app: &App) -> Option<String> {
+    if let Some(m) = app.loading.as_ref() {
+        return Some(m.clone());
+    }
+    if let Some(q) = app.probe_queue.as_ref() {
+        return Some(format!("Reading titles & tags… {}/{}", q.cursor, q.total));
+    }
+    if app.audio.is_loading() {
+        return Some("Loading track…".into());
+    }
+    None
+}
+
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// A small centred panel with a spinner: the loading screen for scans, the
+/// metadata pass and track opening. Drawn last, over everything.
+fn draw_loading(f: &mut Frame, msg: &str) {
+    let area = f.area();
+    if area.width < 10 || area.height < 4 {
+        return;
+    }
+    let tick = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as usize / 80)
+        .unwrap_or(0);
+    let text = format!("{} {}", SPINNER[tick % SPINNER.len()], msg);
+    let w = (text.chars().count() as u16 + 6).min(area.width.saturating_sub(2));
+    let rect = Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - 3) / 2,
+        width: w,
+        height: 3,
+    };
+    let block = Block::bordered();
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            text,
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .alignment(ratatui::layout::Alignment::Center),
+        inner,
+    );
 }
 
 fn draw_tabs(f: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
@@ -1218,7 +1273,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     };
     let line = Line::from(vec![
         Span::styled(
-            truncate(&left, (status_w - 1) as usize),
+            truncate(&left, status_w.saturating_sub(1) as usize),
             Style::default().fg(Color::Black).bg(Color::Gray),
         ),
         Span::styled(hints, Style::default().fg(Color::DarkGray)),

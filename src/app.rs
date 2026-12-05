@@ -262,6 +262,12 @@ pub struct App {
     /// Metadata pass left running after a scan, advanced a slice per frame so
     /// the UI never freezes on a large library.
     pub probe_queue: Option<ProbeQueue>,
+    /// Message for the loading overlay while a blocking phase runs (the
+    /// startup folder scan). `None` when nothing is loading.
+    pub loading: Option<String>,
+    /// Work main.rs hands to run_tui: the startup folder scan and the
+    /// play/pause decision, both of which need the terminal first.
+    pub startup: Option<Startup>,
     /// Size of the last drawn frame, used to map mouse clicks to rows/columns.
     pub screen: ratatui::layout::Rect,
 }
@@ -321,6 +327,8 @@ impl App {
             seek_step,
             prev_time_ms: 0,
             probe_queue: None,
+            loading: None,
+            startup: None,
             screen: ratatui::layout::Rect::new(0, 0, 80, 24),
         };
         app.audio.set_volume(app.volume);
@@ -824,12 +832,26 @@ impl App {
             return;
         }
         let tracks = scanner::scan_dir(&path, self.max_depth);
+        self.adopt_folder(&path, tracks);
+    }
+
+    /// The folder walk on its own: pure filesystem work, so run_tui can move
+    /// it to a thread and keep painting the loading screen while it runs.
+    pub fn walk_folder(&self, path: &Path) -> (std::path::PathBuf, Vec<Track>) {
+        let path = scanner::normalize_path(&path.to_string_lossy());
+        let tracks = scanner::scan_dir(&path, self.max_depth);
+        (path, tracks)
+    }
+
+    /// Everything `add_folder` does after the walk: naming, de-duplication,
+    /// queue bookkeeping, persistence and the incremental metadata pass.
+    pub fn adopt_folder(&mut self, path: &Path, tracks: Vec<Track>) {
         if tracks.is_empty() {
             self.error = Some(format!("no audio files under {}", path.display()));
             return;
         }
         if !self.browsing() && self.active.is_empty() {
-            let name = suggest_playlist_name(&path);
+            let name = suggest_playlist_name(path);
             self.active = name.clone();
             self.playlist.name = name;
         }
@@ -1873,6 +1895,52 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
     let backend = CrosstermBackend::new(std::io::stdout());
     let mut terminal = Terminal::new(backend).map_err(crate::error::Error::Io)?;
 
+    // Startup work main.rs could not run before the terminal existed: the
+    // folder scan happens on a thread behind a loading screen, and the
+    // play/pause decision happens once the playlist is really there.
+    if let Some(st) = app.startup.take() {
+        if let Some(src) = &st.scan {
+            app.loading = Some(format!("Scanning {}", src.display()));
+            terminal.draw(|f| crate::ui::draw(f, app))?;
+            let depth = app.max_depth;
+            let src = src.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let path = scanner::normalize_path(&src.to_string_lossy());
+                let tracks = scanner::scan_dir(&path, depth);
+                let _ = tx.send((path, tracks));
+            });
+            loop {
+                match rx.recv_timeout(Duration::from_millis(80)) {
+                    Ok((path, tracks)) => {
+                        app.loading = None;
+                        app.adopt_folder(&path, tracks);
+                        break;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        terminal.draw(|f| crate::ui::draw(f, app))?;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        app.loading = None;
+                        break;
+                    }
+                }
+            }
+            if let Some(name) = st.new_playlist {
+                app.save_playlist(Some(name.as_str()));
+            } else if app.active.is_empty() {
+                app.error = Some("use --new <name> (or :save <name>) to keep this playlist".into());
+            }
+        }
+        if st.resumed && !st.paused {
+            // restore_session already picked the track, position and state.
+        } else if !st.paused && !app.playlist.is_empty() {
+            app.play_selected();
+        } else if st.paused {
+            app.pause();
+        }
+    }
+
     let frame_target = Duration::from_millis(120);
     // Window title follows the playing track; only repaint when it changes so
     // terminals are not spammed with escape sequences every frame.
@@ -1937,6 +2005,19 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
 }
 
 #[derive(Debug)]
+/// Startup work handed from main.rs to run_tui, so the folder scan can run
+/// behind a loading screen and the play decision waits for the real playlist.
+pub struct Startup {
+    /// Folder to scan before the first frame of real UI.
+    pub scan: Option<std::path::PathBuf>,
+    /// `--new <name>`: keep the scan under this playlist name.
+    pub new_playlist: Option<String>,
+    /// True when the session restore already picked a track to play.
+    pub resumed: bool,
+    /// True for `--start-paused`.
+    pub paused: bool,
+}
+
 pub struct ProbeQueue {
     pub cursor: usize,
     pub total: usize,
@@ -2528,15 +2609,22 @@ impl App {
                 None => self.error = Some("no track selected".into()),
             },
             AppCommand::Probe => {
-                let t0 = std::time::Instant::now();
-                let n = scanner::probe_all(&mut self.visible_mut().tracks);
-                if n > 0 {
-                    self.persist_current();
+                let total = self.visible().len();
+                if total == 0 {
+                    self.status = "Nothing to read metadata for".into();
+                } else {
+                    // Incremental like the add-folder pass: the loading
+                    // overlay and the status line show progress instead of
+                    // a frozen UI while the tags are read.
+                    self.probe_queue = Some(ProbeQueue {
+                        cursor: 0,
+                        total,
+                        updated: 0,
+                        start: std::time::Instant::now(),
+                        to_browse: self.browsing(),
+                    });
+                    self.status = format!("Reading durations and tags for {total} track(s)...");
                 }
-                self.status = format!(
-                    "Read duration/tags for {n} track(s) in {:.1}s",
-                    t0.elapsed().as_secs_f32()
-                );
             }
             AppCommand::Paths(on) => self.show_path = on,
             AppCommand::Reseed(seed) => {

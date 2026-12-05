@@ -413,3 +413,32 @@ fn the_header_equalizer_shows_only_in_clear_space_while_playing() {
         "paused means no animation: {top}"
     );
 }
+
+#[test]
+fn loading_overlay_names_the_phase() {
+    let mut a = app("loading-overlay");
+    a.loading = Some("Scanning /music".into());
+    let buf = render(&mut a, 80, 24);
+    assert!(buf.contains("Scanning /music"));
+    // The spinner actually spins: one braille pattern on the message line.
+    assert!(
+        buf.lines
+            .iter()
+            .any(|l| l.chars().any(|c| "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".contains(c))),
+        "a loading screen without a spinner is just text"
+    );
+}
+
+#[test]
+fn loading_overlay_shows_metadata_progress() {
+    let mut a = app("loading-probe");
+    a.probe_queue = Some(music_player::app::ProbeQueue {
+        cursor: 3,
+        total: 10,
+        updated: 1,
+        start: std::time::Instant::now(),
+        to_browse: false,
+    });
+    let buf = render(&mut a, 80, 24);
+    assert!(buf.contains("Reading titles & tags… 3/10"));
+}
