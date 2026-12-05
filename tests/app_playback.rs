@@ -1323,3 +1323,31 @@ fn a_fresh_playlist_still_needs_a_name_before_it_persists() {
     a.remove_track(0, true);
     assert!(a.dirty, "nothing on disk yet: the unsaved marker stays");
 }
+
+#[test]
+fn the_playlists_tab_counts_follow_edits() {
+    // Regression: autosave wrote the file but left the Playlists tab's cached
+    // (count, duration) stale.
+    let dir = fixture("meta-follow");
+    let mut a = app_in(&dir, 3);
+    a.playlist.name = "Meta".into();
+    a.active = "Meta".into();
+    a.store.save(&a.playlist.clone()).unwrap();
+    a.refresh_playlists();
+    let count = |a: &App| {
+        a.playlist_meta
+            .iter()
+            .find(|(n, _, _)| n == "Meta")
+            .map(|(_, c, _)| *c)
+            .expect("Meta cached")
+    };
+    assert_eq!(count(&a), 3);
+
+    a.track_state.select(Some(0));
+    a.remove_track(0, true);
+    assert_eq!(count(&a), 2, "the count follows a removal");
+
+    a.run_command(":clear tracks");
+    assert_eq!(count(&a), 0, "...and a clear");
+    assert!(!a.dirty);
+}

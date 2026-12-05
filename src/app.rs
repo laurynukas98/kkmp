@@ -376,6 +376,21 @@ impl App {
         }
         if let Err(e) = self.store.save(&pl) {
             self.error = Some(e.to_string());
+            return;
+        }
+        // Keep the Playlists tab's cached counts and durations in step with
+        // the file we just wrote.
+        self.refresh_meta(&name, &pl);
+    }
+
+    /// Update one playlist's cached (count, duration) in place, without
+    /// re-reading every playlist from disk - edits can arrive key-repeat
+    /// fast. A name that is not cached yet means the file is new to the
+    /// store, so the whole list gets rebuilt.
+    fn refresh_meta(&mut self, name: &str, pl: &Playlist) {
+        match self.playlist_meta.iter_mut().find(|(n, _, _)| n == name) {
+            Some(entry) => *entry = (name.to_string(), pl.len(), pl.total_duration()),
+            None => self.refresh_playlists(),
         }
     }
 
