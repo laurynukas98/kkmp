@@ -10,7 +10,7 @@ repeat it — all inside your terminal. One Rust binary, no server, no browser.
 
 **Features:** three tabs (Playlists / Tracks / Now Playing) · playlists saved
 as plain JSON · recursive folder scan with tags and durations · filtering ·
-playlist editing (reorder, remove, rename, add-to) · shuffle with a seed ·
+playlist editing (reorder, remove, rename, add-to, right-click context menu) · shuffle with a seed ·
 repeat off/all/one · volume & mute · clickable seek bar · cover-art backdrop ·
 mouse support · zip/rar archives play without extracting · resumes where you
 left off.
@@ -88,7 +88,9 @@ Press `?` in the app at any time for the full overlay.
 | `left` / `right`, `b` / `f` | seek ∓ one step |
 | `t` | focus the seek bar (`a`/`d` nudge, `Home`/`End` jump, `Esc` back) |
 | `S` · `r` | shuffle on/off · cycle repeat off → all → one |
-| `+` / `-` · `m` | volume · mute |
+| `+` / `-` | volume |
+| `M` | mute |
+| `m` / right-click a track | track menu: remove it, or copy it into another playlist |
 | `v` | show / hide cover art |
 | `j`/`k`, arrows · `g`/`G` | move selection · top / bottom |
 | `1` `2` `3`, `tab` | switch tab |
@@ -137,7 +139,7 @@ the transport so you can still use the interface. If you expected sound:
 
 1. `aplay -l` — does the system see a card?
 2. Try another player (`aplay /usr/share/sounds/freedesktop/stereo/complete.oga`).
-3. `m` mutes — press it again to unmute.
+3. `M` mutes — press it again to unmute.
 4. `KKMP_NO_AUDIO=1` forces silent mode on purpose; unset it for real playback.
 
 ## Development

@@ -6,7 +6,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use crate::app::{fmt_time, fmt_time_opt, App, Focus, Mode, Tab};
+use crate::app::{fmt_time, fmt_time_opt, App, Focus, Menu, MenuKind, Mode, Tab};
 use crate::playlist::{Playlist, RepeatMode};
 
 const PLAY: char = '\u{25b6}';
@@ -31,6 +31,11 @@ pub enum Hit {
     PlaylistRow(usize),
     TrackRow(usize),
     NowRow(usize),
+    /// The track context menu popup itself: swallows clicks so they never
+    /// reach the rows underneath.
+    MenuBody,
+    /// One entry of the open context menu (index into its entry list).
+    MenuEntry(usize),
 }
 
 /// Screen rectangles of every clickable thing, rebuilt each frame.
@@ -94,6 +99,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Tab::Playlists => draw_playlists(f, app, chunks[2], &mut hits),
         Tab::Tracks => draw_tracks(f, app, chunks[2], &mut hits),
         Tab::NowPlaying => draw_now_list(f, app, chunks[2], &mut hits),
+    }
+    // The context menu floats over everything but the help overlay.
+    if let Some(menu) = app.menu.clone() {
+        draw_context_menu(f, app, &menu, area, &mut hits);
     }
     draw_footer(f, app, chunks[3]);
     // Hover always describes what is under the pointer *now*, so scrolling or
@@ -1130,6 +1139,113 @@ fn center_rect(w: u16, h: u16, area: Rect) -> Rect {
     Rect::new(x, y, w, h)
 }
 
+/// The floating track context menu: root (remove / add to) or the playlist
+/// picker submenu. Clamped to the screen, windowed when the list is longer
+/// than fits, with its entries registered as click targets.
+fn draw_context_menu(f: &mut Frame, app: &App, menu: &Menu, area: Rect, hits: &mut HitMap) {
+    let (entries, title) = match menu.kind {
+        MenuKind::Root => (
+            vec![
+                "Remove from playlist".to_string(),
+                "Add to playlist  ›".to_string(),
+            ],
+            " track ",
+        ),
+        MenuKind::AddTo => {
+            let mut names = app.add_to_candidates();
+            if names.is_empty() {
+                names.push("(no other playlists)".to_string());
+            }
+            (names, " add to playlist ")
+        }
+    };
+
+    // Windowing: when the list is longer than the screen allows, keep the
+    // cursor visible by scrolling the window.
+    let max_rows = (area.height.saturating_sub(4)).clamp(1, 14) as usize;
+    let shown = entries.len().min(max_rows);
+    let start = if entries.len() > shown {
+        menu.sel
+            .saturating_sub(shown - 1)
+            .min(entries.len() - shown)
+    } else {
+        0
+    };
+
+    let text_w = entries[start..start + shown]
+        .iter()
+        .map(|e| e.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(title.trim().chars().count());
+    let w = ((text_w + 4) as u16)
+        .min(area.width.saturating_sub(1))
+        .max(8);
+    let h = (shown as u16 + 2).min(area.height);
+
+    // Anchor at the row, flipping above it when the popup would not fit
+    // below, then clamping inside the screen.
+    let mut x = menu.at.0;
+    let mut y = menu.at.1;
+    if x + w > area.width {
+        x = area.width.saturating_sub(w);
+    }
+    if y + h > area.height {
+        y = menu.at.1.saturating_sub(h + 1);
+    }
+    let popup = Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+
+    f.render_widget(Clear, popup);
+    // The body goes in first; entries are pushed after it, so they win the
+    // hit test (later entries take precedence).
+    hits.push(popup, Hit::MenuBody);
+
+    let sel_style = Style::default()
+        .fg(Color::Black)
+        .bg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let lines: Vec<Line> = entries[start..start + shown]
+        .iter()
+        .enumerate()
+        .map(|(row, e)| {
+            let style = if start + row == menu.sel {
+                sel_style
+            } else {
+                Style::default()
+            };
+            Line::from(Span::styled(format!(" {} ", e), style))
+        })
+        .collect();
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(title)
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        popup,
+    );
+
+    // Entry hit rects: the popup interior starts at (x+1, y+1), one row per
+    // entry, matching what was just drawn.
+    for (row, i) in (start..start + shown).enumerate() {
+        hits.push(
+            Rect {
+                x: popup.x + 1,
+                y: popup.y + 1 + row as u16,
+                width: w.saturating_sub(2),
+                height: 1,
+            },
+            Hit::MenuEntry(i),
+        );
+    }
+}
+
 fn draw_help(f: &mut Frame, area: Rect) {
     let lines = help_lines();
     let w = (area.width.saturating_sub(4)).min(96);
@@ -1163,9 +1279,14 @@ fn help_lines() -> Vec<Line<'static>> {
         ),
         ("S", "toggle shuffle"),
         ("r", "cycle repeat: off -> all -> one"),
-        ("+ / - / m", "volume, mute"),
+        ("+ / -", "volume"),
+        ("M", "mute"),
         ("v", "show or hide the cover art backdrop"),
         ("j / k or up / down", "move selection"),
+        (
+            "m / right-click",
+            "track menu: remove from playlist, or copy it into another one",
+        ),
         ("g / G", "jump to top / bottom"),
         ("1 2 3 or tab", "Playlists / Tracks / Now Playing"),
         (

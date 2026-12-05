@@ -589,10 +589,10 @@ fn plus_and_minus_change_the_volume() {
         "- lowers the volume, got {}",
         a.volume
     );
-    a.on_key(key(KeyCode::Char('m')));
-    assert_eq!(a.volume, 0.0, "m mutes");
-    a.on_key(key(KeyCode::Char('m')));
-    assert!(a.volume > 0.0, "m again unmutes");
+    a.on_key(key(KeyCode::Char('M')));
+    assert_eq!(a.volume, 0.0, "M mutes");
+    a.on_key(key(KeyCode::Char('M')));
+    assert!(a.volume > 0.0, "M again unmutes");
 }
 
 #[test]
@@ -1094,4 +1094,101 @@ fn escape_respects_the_unsaved_changes_guard() {
     a.on_key(key(KeyCode::Esc));
     assert!(!a.quit, "unsaved edits must survive a stray esc");
     assert!(a.error.is_some(), "and the user is told why");
+}
+
+// ------------------------------------------------------------------ context menu
+
+use music_player::app::MenuKind;
+
+#[test]
+fn m_opens_the_menu_and_remove_deletes_the_track() {
+    let mut a = loaded("menu-remove");
+    a.track_state.select(Some(0));
+    a.on_key(key(KeyCode::Char('m')));
+    let m = a.menu.as_ref().expect("menu open");
+    assert_eq!(m.kind, MenuKind::Root);
+    assert_eq!(m.track, 0);
+    assert!(m.live);
+    a.on_key(key(KeyCode::Enter)); // "Remove from playlist"
+    assert!(a.menu.is_none());
+    assert_eq!(a.playlist.len(), 2);
+    assert!(a.dirty, "removal marks the playlist unsaved");
+}
+
+#[test]
+fn context_menu_copies_a_track_into_another_playlist() {
+    let dir = fixture("menu-addto");
+    let mut a = app_in(&dir, 2);
+    // A second, empty playlist to copy into.
+    let other = music_player::playlist::Playlist::new("Other");
+    a.store.save(&other).unwrap();
+    a.refresh_playlists();
+
+    a.track_state.select(Some(1));
+    a.on_key(key(KeyCode::Char('m')));
+    a.on_key(key(KeyCode::Down)); // "Add to playlist  ›"
+    a.on_key(key(KeyCode::Enter)); // open the submenu
+    assert_eq!(a.menu.as_ref().unwrap().kind, MenuKind::AddTo);
+    a.on_key(key(KeyCode::Enter)); // the only candidate: "Other"
+    assert!(a.menu.is_none());
+
+    let pl = a.store.load("Other").unwrap();
+    assert_eq!(pl.len(), 1);
+    assert_eq!(pl.tracks[0].path, a.playlist.tracks[1].path);
+    assert_eq!(a.playlist.len(), 2, "the source playlist is untouched");
+}
+
+#[test]
+fn escape_walks_back_out_of_the_context_menu() {
+    let mut a = loaded("menu-esc");
+    // The submenu needs somewhere to go: a second saved playlist.
+    let other = music_player::playlist::Playlist::new("Second");
+    a.store.save(&other).unwrap();
+    a.refresh_playlists();
+    a.track_state.select(Some(0));
+    a.on_key(key(KeyCode::Char('m')));
+    a.on_key(key(KeyCode::Down));
+    a.on_key(key(KeyCode::Enter)); // submenu
+    assert_eq!(a.menu.as_ref().unwrap().kind, MenuKind::AddTo);
+    a.on_key(key(KeyCode::Esc)); // back to the root
+    assert_eq!(a.menu.as_ref().unwrap().kind, MenuKind::Root);
+    a.on_key(key(KeyCode::Esc)); // closed
+    assert!(a.menu.is_none());
+}
+
+#[test]
+fn right_click_opens_and_the_mouse_can_use_the_menu() {
+    let mut a = loaded("menu-mouse");
+    draw_hits(&mut a);
+    let right = mouse(
+        crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
+        50,
+        6,
+    );
+    assert!(a.on_mouse(right));
+    let m = a
+        .menu
+        .as_ref()
+        .expect("right-click on a row opens the menu");
+    assert_eq!(m.track, 1, "the clicked row, not the old selection");
+    assert_eq!(a.track_state.selected(), Some(1));
+
+    // A redraw registers the popup's hit rects; clicking its first entry
+    // ("Remove from playlist") removes the track.
+    draw_hits(&mut a);
+    assert!(a.on_mouse(click(52, 8)));
+    assert!(a.menu.is_none(), "activating an entry closes the menu");
+    assert_eq!(a.playlist.len(), 2);
+
+    // And a left click anywhere else just closes it.
+    a.track_state.select(Some(0));
+    draw_hits(&mut a);
+    a.on_mouse(mouse(
+        crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
+        50,
+        5,
+    ));
+    assert!(a.menu.is_some());
+    assert!(a.on_mouse(click(50, 15)));
+    assert!(a.menu.is_none(), "clicking outside closes the menu");
 }

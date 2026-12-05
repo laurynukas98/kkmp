@@ -50,6 +50,30 @@ pub enum Focus {
     SeekBar,
 }
 
+/// Which level of the track context menu is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKind {
+    /// "Remove from playlist" / "Add to playlist ›".
+    Root,
+    /// Pick one of the other playlists to copy the track into.
+    AddTo,
+}
+
+/// The open track context menu: right-click a track row or press `m`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Menu {
+    pub kind: MenuKind,
+    /// Cursor within the entries of the current level.
+    pub sel: usize,
+    /// Playlist index of the track the menu belongs to.
+    pub track: usize,
+    /// False when the track belongs to a browsed (non-live) copy.
+    pub live: bool,
+    /// Screen position the popup anchors to (below and right of the row,
+    /// clamped to the screen while drawing).
+    pub at: (u16, u16),
+}
+
 /// Everything the player owns: the playlists on disk, the working playlist, the
 /// play queue, and the audio worker.
 pub struct App {
@@ -112,6 +136,8 @@ pub struct App {
     pub quit: bool,
     pub help: bool,
     pub show_path: bool,
+    /// The open track context menu, if any.
+    pub menu: Option<Menu>,
 
     /// Cover art for the current track, extracted once on load. The UI caches
     /// the rendered cells keyed by box size so a resize does not re-decode.
@@ -171,6 +197,7 @@ impl App {
             error_at: std::time::Instant::now(),
             shown_error: None,
             confirm_remove: None,
+            menu: None,
             dirty: false,
             cover: None,
             cover_bg: None,
@@ -760,6 +787,174 @@ impl App {
         }
     }
 
+    /// Every saved playlist the context menu can offer as an "add to" target:
+    /// all of them except the one currently live (and the browsed copy, when
+    /// the menu belongs to it).
+    pub fn add_to_candidates(&self) -> Vec<String> {
+        let browsed = self.browse.as_ref().map(|b| b.name.clone());
+        self.playlist_names
+            .iter()
+            .filter(|n| **n != self.active && browsed.as_deref() != Some(n.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// `m`: open the context menu for the selected track of the current tab.
+    pub fn open_menu_for_selection(&mut self) {
+        let (track, live, hit) = match self.tab {
+            Tab::Playlists => return,
+            Tab::NowPlaying => match self.now_state.selected() {
+                Some(i) => (i, true, Hit::NowRow(i)),
+                None => {
+                    self.error = Some("no track selected".into());
+                    return;
+                }
+            },
+            Tab::Tracks => match self.selected_track() {
+                Some(i) => (i, !self.browsing(), Hit::TrackRow(i)),
+                None => {
+                    self.error = Some("no track selected".into());
+                    return;
+                }
+            },
+        };
+        // Anchor just under the row the menu belongs to; the popup is clamped
+        // to the screen while drawing. Without a known rect (no draw yet),
+        // fall back to the upper-left third.
+        let at = self
+            .hits
+            .entries()
+            .iter()
+            .rev()
+            .find(|(_, h)| *h == hit)
+            .map(|(r, _)| {
+                (
+                    r.x,
+                    (r.y + r.height).min(self.screen.height.saturating_sub(1)),
+                )
+            })
+            .unwrap_or((self.screen.width / 4, self.screen.height / 3));
+        self.menu = Some(Menu {
+            kind: MenuKind::Root,
+            sel: 0,
+            track,
+            live,
+            at,
+        });
+    }
+
+    /// Right button press: open the menu on a track row, activate a menu
+    /// entry, or close whatever is open.
+    fn on_right_click(&mut self, x: u16, y: u16) -> bool {
+        if self.menu.is_some() {
+            match self.hits.at(x, y).map(|(_, h)| h) {
+                Some(Hit::MenuEntry(i)) => self.menu_activate(i),
+                _ => self.menu = None,
+            }
+            return true;
+        }
+        match self.hits.at(x, y).map(|(_, h)| h) {
+            Some(Hit::TrackRow(p)) => {
+                self.track_state.select(Some(p));
+                self.menu = Some(Menu {
+                    kind: MenuKind::Root,
+                    sel: 0,
+                    track: p,
+                    live: !self.browsing(),
+                    at: (x, y.saturating_add(1)),
+                });
+                true
+            }
+            Some(Hit::NowRow(p)) => {
+                self.now_state.select(Some(p));
+                self.menu = Some(Menu {
+                    kind: MenuKind::Root,
+                    sel: 0,
+                    track: p,
+                    live: true,
+                    at: (x, y.saturating_add(1)),
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// How many entries the current menu level shows.
+    fn menu_len(&self) -> usize {
+        match self.menu {
+            Some(Menu {
+                kind: MenuKind::Root,
+                ..
+            }) => 2,
+            Some(Menu {
+                kind: MenuKind::AddTo,
+                ..
+            }) => self.add_to_candidates().len().max(1),
+            None => 0,
+        }
+    }
+
+    /// Execute the selected (or clicked) entry of the open menu.
+    fn menu_activate(&mut self, sel: usize) {
+        let Some(menu) = self.menu.clone() else {
+            return;
+        };
+        match menu.kind {
+            MenuKind::Root => match sel {
+                0 => {
+                    self.menu = None;
+                    self.remove_track(menu.track, menu.live);
+                }
+                _ => {
+                    if self.add_to_candidates().is_empty() {
+                        self.status = "no other playlists yet - :new <name>".into();
+                    } else {
+                        let m = self.menu.as_mut().expect("menu open");
+                        m.kind = MenuKind::AddTo;
+                        m.sel = 0;
+                    }
+                }
+            },
+            MenuKind::AddTo => {
+                let names = self.add_to_candidates();
+                if let Some(name) = names.get(sel).cloned() {
+                    self.menu = None;
+                    self.copy_track_to(menu.track, menu.live, &name);
+                }
+            }
+        }
+    }
+
+    /// Copy a track (from the live or a browsed playlist) into another saved
+    /// playlist, without touching the source.
+    fn copy_track_to(&mut self, index: usize, live: bool, playlist: &str) {
+        let track = if live {
+            self.playlist.tracks.get(index).cloned()
+        } else {
+            self.browse
+                .as_ref()
+                .and_then(|b| b.tracks.get(index).cloned())
+        };
+        let Some(track) = track else { return };
+        match self.store.load(playlist) {
+            Ok(mut pl) => {
+                if pl.add(track) {
+                    match self.store.save(&pl) {
+                        Ok(_) => {
+                            self.status = format!("Added to {playlist} (now {} tracks)", pl.len());
+                            self.refresh_playlists();
+                        }
+                        Err(e) => self.error = Some(e.to_string()),
+                    }
+                } else {
+                    self.status = format!("{playlist} already contains that track");
+                }
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
     pub fn create_from_current(&mut self, name: &str) {
         let name = Store::sanitize(name);
         if name.is_empty() {
@@ -1021,10 +1216,27 @@ impl App {
                 return true;
             }
             MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => return false,
+            MouseEventKind::Down(MouseButton::Right) => {
+                return self.on_right_click(m.column, m.row) || hover_changed;
+            }
             MouseEventKind::Down(_) => {}
         }
         if !matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
             return hover_changed;
+        }
+        // With the context menu open, clicks are either entries (activate)
+        // or "somewhere else" (close, and carry on as a normal click when
+        // there is something to click). The popup body itself swallows the
+        // click so it never reaches the rows underneath.
+        if self.menu.is_some() {
+            match self.hits.at(m.column, m.row).map(|(_, h)| h) {
+                Some(Hit::MenuEntry(i)) => {
+                    self.menu_activate(i);
+                    return true;
+                }
+                Some(Hit::MenuBody) => return true,
+                _ => self.menu = None,
+            }
         }
         let Some((rect, hit)) = self.hits.at(m.column, m.row) else {
             return hover_changed;
@@ -1077,6 +1289,8 @@ impl App {
                 }
                 true
             }
+            // Handled by the menu interplay above; unreachable here.
+            Hit::MenuEntry(_) | Hit::MenuBody => false,
         };
         acted || hover_changed
     }
@@ -1599,7 +1813,48 @@ impl App {
         }
     }
 
+    /// Keys while the track context menu is open.
+    fn on_menu_key(&mut self, key: KeyEvent) {
+        let len = self.menu_len();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(m) = &mut self.menu {
+                    m.sel = m.sel.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(m) = &mut self.menu {
+                    m.sel = (m.sel + 1).min(len.saturating_sub(1));
+                }
+            }
+            KeyCode::Enter => {
+                let sel = self.menu.as_ref().map(|m| m.sel).unwrap_or(0);
+                self.menu_activate(sel);
+            }
+            KeyCode::Esc => {
+                // In the submenu, Esc goes one level up; at the root it
+                // closes the menu.
+                let back = matches!(self.menu.as_ref().map(|m| m.kind), Some(MenuKind::AddTo));
+                if back {
+                    if let Some(m) = &mut self.menu {
+                        m.kind = MenuKind::Root;
+                        m.sel = 0;
+                    }
+                } else {
+                    self.menu = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn on_normal_key(&mut self, key: KeyEvent) {
+        // The context menu is modal: it owns every key while open.
+        if self.menu.is_some() {
+            self.on_menu_key(key);
+            return;
+        }
+
         // A pending "delete this playlist?" prompt swallows the next key.
         if self.confirm_remove.is_some() {
             let idx = self.confirm_remove.take().unwrap();
@@ -1741,6 +1996,10 @@ impl App {
                 return;
             }
             KeyCode::Char('m') => {
+                self.open_menu_for_selection();
+                return;
+            }
+            KeyCode::Char('M') => {
                 self.toggle_mute();
                 return;
             }
