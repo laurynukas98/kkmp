@@ -102,7 +102,18 @@ Press `?` in the app at any time for the full overlay.
 
 The mouse works too: click to select, double-click to play or open,
 click/drag the progress bar to seek, click tabs and the header's shuffle /
-repeat, wheel scrolls.
+repeat, wheel scrolls, right-click a track for its context menu and
+right-click the table header for the column menu.
+
+### Columns
+
+The table shows `#`, `TITLE`, `ARTIST`, `LENGTH` by default. Right-clicking
+the header opens a menu with every column — a tick (`✓`) marks the ones that
+are on screen, a blank marks a hidden one — and toggling keeps the menu open
+so several columns can be set in one go: `FORMAT` (mp3 / flac / ogg / …),
+`YEAR`, `ALBUM` next to the classic four. The choice is stored in the session
+file, so it survives a restart; sessions written by older kkmp fall back to
+the default four.
 
 ## Commands
 
@@ -128,6 +139,9 @@ Press `:` to open the command line (`:help` lists everything). The common ones:
   `enter` plays a track and adopts that playlist for playback.
 - **Now Playing** — always the playlist that is actually playing, no matter
   what the Tracks tab is showing.
+
+Both track tables share the column set from the header menu, and the flexible
+columns (title, artist, album) widen to fill the space when one is hidden.
 
 Playlists live in `~/.config/kkmp/playlists/*.json` — plain, editable JSON.
 

@@ -31,6 +31,8 @@ pub struct Track {
     pub artist: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
+    /// Tag year, kept as written in the file ("1994", "1994-05", ...).
+    pub year: Option<String>,
     /// Stored as whole milliseconds so the JSON stays human-readable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
@@ -85,6 +87,18 @@ impl Track {
             Some(e) => format!("{} › {}", self.path.display(), e),
             None => self.path.to_string_lossy().into_owned(),
         }
+    }
+
+    /// The file kind for the column: the member's extension when the track
+    /// lives inside an archive, else the file's own.
+    pub fn display_format(&self) -> String {
+        let src = match &self.entry {
+            Some(e) => Path::new(e),
+            None => &self.path,
+        };
+        src.extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_else(|| "?".to_string())
     }
 
     pub fn display_artist(&self) -> String {

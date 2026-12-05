@@ -6,7 +6,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use crate::app::{fmt_time, fmt_time_opt, App, Focus, Menu, MenuKind, Mode, Tab};
+use crate::app::{fmt_time, fmt_time_opt, App, Col, Cols, Focus, Menu, MenuKind, Mode, Tab};
 use crate::playlist::{Playlist, RepeatMode};
 
 const PLAY: char = '\u{25b6}';
@@ -31,6 +31,9 @@ pub enum Hit {
     PlaylistRow(usize),
     TrackRow(usize),
     NowRow(usize),
+    /// The column header row of a track table: right-click opens the
+    /// show / hide columns menu.
+    Header,
     /// The track context menu popup itself: swallows clicks so they never
     /// reach the rows underneath.
     MenuBody,
@@ -666,7 +669,7 @@ fn draw_tracks(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap) {
             },
         },
     );
-    let table = track_table(rows, title, backdrop);
+    let table = track_table(rows, title, backdrop, &app.cols);
 
     // Same offset-for-life rule as the other two lists: see draw_playlists.
     let mut st = ratatui::widgets::TableState::default().with_offset(app.track_offset);
@@ -677,6 +680,7 @@ fn draw_tracks(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap) {
     }
     app.track_offset = st.offset();
     push_list_rows(area, st.offset(), app.rows.len(), hits, HitRow::Track);
+    push_header_hit(area, hits);
 }
 
 /// How much of the cover's brightness survives as the list background.
@@ -847,7 +851,7 @@ fn draw_now_list(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap) {
             },
         },
     );
-    let table = track_table(rows, title, backdrop);
+    let table = track_table(rows, title, backdrop, &app.cols);
 
     // Same offset-for-life rule as the other two lists: see draw_playlists.
     let mut st = ratatui::widgets::TableState::default().with_offset(app.now_offset);
@@ -858,6 +862,7 @@ fn draw_now_list(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap) {
     }
     app.now_offset = st.offset();
     push_list_rows(area, st.offset(), app.playlist.len(), hits, HitRow::Now);
+    push_header_hit(area, hits);
 }
 
 /// Which list a row rectangle belongs to.
@@ -871,6 +876,21 @@ enum HitRow {
 /// Record one hit rect per *visible* row of a bordered list or table, so a
 /// click maps to the row index under the pointer even while scrolled. Tables
 /// spend their first inner row on the header; lists do not.
+/// The header row is the first inner line of a bordered table: right-click
+/// there to open the column menu.
+fn push_header_hit(area: Rect, hits: &mut HitMap) {
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    hits.push(
+        Rect {
+            x: inner.x,
+            y: inner.y,
+            width: inner.width,
+            height: 1,
+        },
+        Hit::Header,
+    );
+}
+
 fn push_list_rows(area: Rect, offset: usize, count: usize, hits: &mut HitMap, kind: HitRow) {
     let inner = Block::default().borders(Borders::ALL).inner(area);
     let first = if matches!(kind, HitRow::Playlist) {
@@ -969,48 +989,65 @@ fn track_rows<'a>(app: &App, pl: &'a Playlist, idxs: &[usize], ctx: RowCtx) -> V
                 t.display_title()
             };
             let known = t.duration().is_some();
-            let cells: Vec<Cell> = vec![
-                Cell::from(Span::styled(marker.to_string(), base)),
-                Cell::from(Span::styled(format!("{}", idx + 1), base)),
-                Cell::from(Span::styled(name_col, base)),
-                Cell::from(Span::styled(t.display_artist(), {
-                    let mut s = Style::default().fg(if is_playing {
-                        Color::Green
-                    } else if is_sel {
-                        sel_fg
-                    } else {
-                        Color::DarkGray
-                    });
-                    if hov {
-                        s = s.add_modifier(Modifier::UNDERLINED);
-                    }
-                    s
-                })),
-                Cell::from(Span::styled(
-                    if known {
-                        fmt_time_opt(t.duration())
-                    } else {
-                        "?".to_string()
-                    },
-                    {
-                        let mut s = Style::default().fg(if known {
-                            if is_playing {
-                                Color::Green
-                            } else if is_sel {
-                                sel_fg
-                            } else {
-                                Color::Reset
-                            }
+            // Metadata columns (artist, format, year, album) share one style:
+            // dim unless the row is playing or selected, underlined on hover.
+            let meta = {
+                let mut s = Style::default().fg(if is_playing {
+                    Color::Green
+                } else if is_sel {
+                    sel_fg
+                } else {
+                    Color::DarkGray
+                });
+                if hov {
+                    s = s.add_modifier(Modifier::UNDERLINED);
+                }
+                s
+            };
+            let mut cells = vec![Cell::from(Span::styled(marker.to_string(), base))];
+            for &c in Col::ALL.iter() {
+                if !app.cols.visible(c) {
+                    continue;
+                }
+                cells.push(match c {
+                    Col::Num => Cell::from(Span::styled(format!("{}", idx + 1), base)),
+                    Col::Title => Cell::from(Span::styled(name_col.clone(), base)),
+                    Col::Artist => Cell::from(Span::styled(t.display_artist(), meta)),
+                    Col::Format => Cell::from(Span::styled(t.display_format(), meta)),
+                    Col::Year => Cell::from(Span::styled(
+                        t.year.clone().unwrap_or_else(|| "?".to_string()),
+                        meta,
+                    )),
+                    Col::Album => Cell::from(Span::styled(
+                        t.album.clone().unwrap_or_else(|| "?".to_string()),
+                        meta,
+                    )),
+                    Col::Length => Cell::from(Span::styled(
+                        if known {
+                            fmt_time_opt(t.duration())
                         } else {
-                            Color::DarkGray
-                        });
-                        if hov {
-                            s = s.add_modifier(Modifier::UNDERLINED);
-                        }
-                        s
-                    },
-                )),
-            ];
+                            "?".to_string()
+                        },
+                        {
+                            let mut s = Style::default().fg(if known {
+                                if is_playing {
+                                    Color::Green
+                                } else if is_sel {
+                                    sel_fg
+                                } else {
+                                    Color::Reset
+                                }
+                            } else {
+                                Color::DarkGray
+                            });
+                            if hov {
+                                s = s.add_modifier(Modifier::UNDERLINED);
+                            }
+                            s
+                        },
+                    )),
+                });
+            }
             Row::new(cells)
         })
         .collect()
@@ -1033,20 +1070,42 @@ fn strip() -> Color {
     }
 }
 
-fn track_table(rows: Vec<Row>, title: String, backdrop: bool) -> Table {
+fn track_table<'a>(rows: Vec<Row<'a>>, title: String, backdrop: bool, cols: &Cols) -> Table<'a> {
     // No background band: over the backdrop it turned into a floating box.
-    let header = Row::new(vec!["", "#", "TITLE", "ARTIST", "LENGTH"]).style(
+    // Only the visible columns get a header cell and a width; the flexible
+    // ones (title, artist, album) split the slack between them, so hiding
+    // one lets the others widen instead of leaving a gap.
+    let spec: Vec<(&'static str, u16, Option<u16>)> = Col::ALL
+        .iter()
+        .filter(|c| cols.visible(**c))
+        .map(|c| match c {
+            Col::Num => ("#", 0, Some(4)),
+            Col::Title => ("TITLE", 42, None),
+            Col::Artist => ("ARTIST", 30, None),
+            Col::Length => ("LENGTH", 0, Some(8)),
+            Col::Format => ("FORMAT", 0, Some(6)),
+            Col::Year => ("YEAR", 0, Some(6)),
+            Col::Album => ("ALBUM", 20, None),
+        })
+        .collect();
+    let total_flex: u16 = spec.iter().map(|(_, f, _)| f).sum();
+    let mut header: Vec<Cell> = vec![Cell::from("")];
+    let mut widths: Vec<Constraint> = vec![Constraint::Length(2)];
+    for (label, flex, fixed) in &spec {
+        header.push(Cell::from(*label));
+        widths.push(match fixed {
+            Some(w) => Constraint::Length(*w),
+            None if total_flex > 0 => {
+                Constraint::Percentage((f32::from(*flex) * 100.0 / f32::from(total_flex)) as u16)
+            }
+            None => Constraint::Min(6),
+        });
+    }
+    let header = Row::new(header).style(
         Style::default()
             .fg(Color::DarkGray)
             .add_modifier(Modifier::BOLD),
     );
-    let widths = [
-        Constraint::Length(2),
-        Constraint::Length(4),
-        Constraint::Percentage(42),
-        Constraint::Percentage(30),
-        Constraint::Length(8),
-    ];
     Table::new(rows, widths)
         .header(header)
         .column_spacing(1)
@@ -1165,6 +1224,25 @@ fn draw_context_menu(f: &mut Frame, app: &App, menu: &Menu, area: Rect, hits: &m
             }
             (names, " add to playlist ")
         }
+        // A tick means the column is on the screen; a blank means it is
+        // hidden. Toggling keeps the menu open so the marks update in place.
+        MenuKind::Cols => (
+            Col::ALL
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{} {}",
+                        if app.cols.visible(*c) {
+                            "\u{2713}"
+                        } else {
+                            " "
+                        },
+                        c.label()
+                    )
+                })
+                .collect(),
+            " columns ",
+        ),
     };
 
     // Windowing: when the list is longer than the screen allows, keep the
@@ -1303,6 +1381,10 @@ fn help_lines() -> Vec<Line<'static>> {
         (
             "mouse, header",
             "click shuffle to toggle it, click repeat to cycle off -> all -> one",
+        ),
+        (
+            "right-click header",
+            "show / hide columns; a tick marks the shown ones",
         ),
         (
             "enter in Playlists",
@@ -1566,7 +1648,8 @@ mod tests {
         assert_eq!(hit(50, 6), Some(Hit::TrackRow(1)));
         assert_eq!(hit(50, 7), None);
         assert_eq!(hit(0, 4), None, "the border is not clickable");
-        assert_eq!(hit(50, 4), None, "the table header is not clickable");
+        // The header row is a hit target: right-click opens the column menu.
+        assert_eq!(hit(50, 4), Some(Hit::Header));
     }
 
     #[test]

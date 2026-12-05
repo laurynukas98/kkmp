@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::app::Cols;
 use crate::playlist::RepeatMode;
 
 /// A snapshot of the playback state, saved periodically while kkmp runs and
@@ -24,6 +25,11 @@ pub struct Session {
     /// Restoring the seed keeps the shuffle order identical to the last run.
     pub shuffle_seed: u64,
     pub repeat: RepeatMode,
+    /// Table column visibility, so the header menu's choice survives a
+    /// restart. Sessions written before this field existed fall back to
+    /// the default four columns.
+    #[serde(default)]
+    pub cols: Cols,
 }
 
 impl Default for Session {
@@ -38,6 +44,7 @@ impl Default for Session {
             shuffle: false,
             shuffle_seed: 0,
             repeat: RepeatMode::default(),
+            cols: Cols::default(),
         }
     }
 }

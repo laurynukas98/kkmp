@@ -355,3 +355,28 @@ fn the_playlists_list_keeps_its_scroll_too() {
     render(&mut a, 100, 30);
     assert_eq!(a.playlist_offset, scrolled);
 }
+
+#[test]
+fn columns_default_to_the_classic_four_and_can_be_added() {
+    let mut a = populated("cols-default");
+    let s = render(&mut a, 100, 24);
+    for h in ["#", "TITLE", "ARTIST", "LENGTH"] {
+        assert!(s.contains(h), "{h} should show by default:\n{}", s.dump());
+    }
+    for h in ["FORMAT", "YEAR", "ALBUM"] {
+        assert!(!s.contains(h), "{h} should be hidden by default");
+    }
+
+    a.cols.format = true;
+    a.cols.year = true;
+    a.cols.album = true;
+    let s = render(&mut a, 100, 24);
+    for h in ["FORMAT", "YEAR", "ALBUM"] {
+        assert!(s.contains(h), "{h} should show once enabled:\n{}", s.dump());
+    }
+
+    a.cols.album = false;
+    let s = render(&mut a, 100, 24);
+    assert!(!s.contains("ALBUM"), "hiding a column removes its header");
+    assert!(s.contains("TITLE"), "the rest survive");
+}

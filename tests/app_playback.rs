@@ -1351,3 +1351,72 @@ fn the_playlists_tab_counts_follow_edits() {
     assert_eq!(count(&a), 0, "...and a clear");
     assert!(!a.dirty);
 }
+
+fn right_click(col: u16, row: u16) -> crossterm::event::MouseEvent {
+    mouse(
+        crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
+        col,
+        row,
+    )
+}
+
+fn find_hit(a: &App, want: fn(&Hit) -> bool) -> Option<(u16, u16)> {
+    for y in 0..24u16 {
+        for x in 0..100u16 {
+            if a.hits.at(x, y).is_some_and(|(_, h)| want(&h)) {
+                return Some((x, y));
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn right_clicking_the_header_opens_the_column_menu_and_toggles() {
+    let dir = fixture("cols-menu");
+    let mut a = app_in(&dir, 3);
+    draw_hits(&mut a);
+
+    let (x, y) = find_hit(&a, |h| matches!(h, Hit::Header)).expect("header is a hit target");
+    assert!(a.on_mouse(right_click(x, y)));
+    assert_eq!(
+        a.menu.as_ref().unwrap().kind,
+        music_player::app::MenuKind::Cols
+    );
+
+    // Entry 5 is YEAR (order: #, TITLE, ARTIST, LENGTH, FORMAT, YEAR, ALBUM).
+    draw_hits(&mut a);
+    let (xx, yy) = find_hit(&a, |h| matches!(h, Hit::MenuEntry(5))).expect("YEAR entry");
+    a.on_mouse(right_click(xx, yy));
+    assert!(a.cols.year, "clicking YEAR shows the column");
+    assert_eq!(
+        a.menu.as_ref().unwrap().kind,
+        music_player::app::MenuKind::Cols,
+        "the menu stays open so more columns can be set"
+    );
+
+    // Toggle it back off.
+    draw_hits(&mut a);
+    let (xx, yy) = find_hit(&a, |h| matches!(h, Hit::MenuEntry(5))).expect("YEAR entry");
+    a.on_mouse(right_click(xx, yy));
+    assert!(!a.cols.year);
+}
+
+#[test]
+fn the_column_choice_survives_a_restart() {
+    let dir = fixture("cols-session");
+    let mut a = app_in(&dir, 2);
+    a.cols.year = true;
+    a.cols.album = true;
+    let path = music_player::session::path_for(&dir.join("cfg"));
+    music_player::session::save(&path, &a.session());
+
+    let mut b = app_in(&dir, 2);
+    assert!(!b.cols.year, "a fresh app starts on the default columns");
+    b.restore_session(&music_player::session::load(&path).unwrap());
+    assert!(
+        b.cols.year && b.cols.album,
+        "the choice comes back with the session"
+    );
+    assert!(!b.cols.format, "untouched columns stay at their default");
+}

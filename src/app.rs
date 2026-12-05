@@ -4,6 +4,7 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
+use serde::{Deserialize, Serialize};
 
 use crate::archive;
 use crate::audio::{Audio, Event};
@@ -57,6 +58,100 @@ pub enum MenuKind {
     Root,
     /// Pick one of the other playlists to copy the track into.
     AddTo,
+    /// Show / hide a table column; opened by right-clicking the header.
+    Cols,
+}
+
+/// One table column that can be hidden or shown from the header menu, in
+/// display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Col {
+    Num,
+    Title,
+    Artist,
+    Length,
+    Format,
+    Year,
+    Album,
+}
+
+impl Col {
+    pub const ALL: [Col; 7] = [
+        Col::Num,
+        Col::Title,
+        Col::Artist,
+        Col::Length,
+        Col::Format,
+        Col::Year,
+        Col::Album,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Col::Num => "#",
+            Col::Title => "TITLE",
+            Col::Artist => "ARTIST",
+            Col::Length => "LENGTH",
+            Col::Format => "FORMAT",
+            Col::Year => "YEAR",
+            Col::Album => "ALBUM",
+        }
+    }
+}
+
+/// Which table columns are visible. The default is what the player has
+/// always shown: #, TITLE, ARTIST, LENGTH.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cols {
+    pub num: bool,
+    pub title: bool,
+    pub artist: bool,
+    pub length: bool,
+    pub format: bool,
+    pub year: bool,
+    pub album: bool,
+}
+
+impl Default for Cols {
+    fn default() -> Self {
+        Self {
+            num: true,
+            title: true,
+            artist: true,
+            length: true,
+            format: false,
+            year: false,
+            album: false,
+        }
+    }
+}
+
+impl Cols {
+    pub fn visible(&self, c: Col) -> bool {
+        match c {
+            Col::Num => self.num,
+            Col::Title => self.title,
+            Col::Artist => self.artist,
+            Col::Length => self.length,
+            Col::Format => self.format,
+            Col::Year => self.year,
+            Col::Album => self.album,
+        }
+    }
+
+    pub fn toggle(&mut self, c: Col) {
+        let v = self.visible(c);
+        match c {
+            Col::Num => self.num = !v,
+            Col::Title => self.title = !v,
+            Col::Artist => self.artist = !v,
+            Col::Length => self.length = !v,
+            Col::Format => self.format = !v,
+            Col::Year => self.year = !v,
+            Col::Album => self.album = !v,
+        }
+    }
 }
 
 /// The open track context menu: right-click a track row or press `m`.
@@ -95,6 +190,9 @@ pub struct App {
     pub input: String,
 
     pub track_state: ListState,
+    /// Table column visibility, toggled from the header menu and kept in
+    /// the session.
+    pub cols: Cols,
     /// Scroll offsets of the three lists, kept between frames so a click or
     /// a wheel notch on an already-visible row never snaps the view.
     pub track_offset: usize,
@@ -182,6 +280,7 @@ impl App {
             mode: Mode::Normal,
             input: String::new(),
             track_state: ListState::default(),
+            cols: Cols::default(),
             track_offset: 0,
             playlist_offset: 0,
             now_offset: 0,
@@ -555,6 +654,10 @@ impl App {
                     t.album = info.album;
                     touched = true;
                 }
+                if t.year.is_none() {
+                    t.year = info.year;
+                    touched = true;
+                }
                 if touched {
                     q.updated += 1;
                 }
@@ -914,6 +1017,16 @@ impl App {
                 });
                 true
             }
+            Some(Hit::Header) => {
+                self.menu = Some(Menu {
+                    kind: MenuKind::Cols,
+                    sel: 0,
+                    track: 0,
+                    live: false,
+                    at: (x, y.saturating_add(1)),
+                });
+                true
+            }
             _ => false,
         }
     }
@@ -930,6 +1043,10 @@ impl App {
                 live,
                 ..
             }) => self.add_to_candidates(live).len().max(1),
+            Some(Menu {
+                kind: MenuKind::Cols,
+                ..
+            }) => Col::ALL.len(),
             None => 0,
         }
     }
@@ -940,6 +1057,13 @@ impl App {
             return;
         };
         match menu.kind {
+            // Toggling keeps the menu open so several columns can be set
+            // in one go; the check marks update in place.
+            MenuKind::Cols => {
+                if let Some(c) = Col::ALL.get(sel) {
+                    self.cols.toggle(*c);
+                }
+            }
             MenuKind::Root => match sel {
                 0 => {
                     self.menu = None;
@@ -1302,6 +1426,9 @@ impl App {
                 self.focus = Focus::List;
                 true
             }
+            // Left-clicking the header does nothing; the column menu is
+            // right-click only.
+            Hit::Header => false,
             Hit::Transport => {
                 self.toggle_play();
                 true
@@ -1447,6 +1574,7 @@ impl App {
             shuffle: self.queue.shuffle_enabled(),
             shuffle_seed: self.queue.seed(),
             repeat: self.repeat,
+            cols: self.cols,
         }
     }
 
@@ -1455,6 +1583,9 @@ impl App {
     /// that no longer exists (deleted playlist, removed track) degrades
     /// gracefully - at worst the app simply starts empty.
     pub fn restore_session(&mut self, s: &Session) {
+        // Column choice applies whether or not a playlist comes back with
+        // the session.
+        self.cols = s.cols;
         let Some(name) = s.playlist.clone() else {
             return;
         };
