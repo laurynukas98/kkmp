@@ -2076,11 +2076,14 @@ struct ProbePass {
 fn apply_probe_info(t: &mut Track, info: &scanner::ProbeInfo) -> bool {
     let mut touched = false;
     if let Some(off) = t.start_offset_ms {
-        // The image's probed duration is the album's; a pseudo-track's is
-        // what remains after its start offset.
-        if let Some(dur) = info.duration {
-            t.set_duration(Some(dur.saturating_sub(Duration::from_millis(off))));
-            touched = true;
+        // Only the last pseudo-track lacks a length: the image's probed
+        // duration is the album's, and this track's is what remains after
+        // its start offset. Deltas from the sheet stay authoritative.
+        if t.duration_ms.is_none() {
+            if let Some(dur) = info.duration {
+                t.set_duration(Some(dur.saturating_sub(Duration::from_millis(off))));
+                touched = true;
+            }
         }
     } else if t.duration_ms.is_none() && info.duration.is_some() {
         t.set_duration(info.duration);
