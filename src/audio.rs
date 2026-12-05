@@ -11,10 +11,19 @@ use rodio::{OutputStream, Sink};
 pub const NONE: usize = usize::MAX;
 
 /// Spectrum bands behind the header equalizer, low to high.
-pub const VIZ_BANDS: usize = 8;
+pub const VIZ_BANDS: usize = 16;
 
-/// Centre frequency of each band in Hz.
-const VIZ_FREQS: [f32; VIZ_BANDS] = [80.0, 160.0, 320.0, 640.0, 1250.0, 2500.0, 5000.0, 10000.0];
+/// Centre frequency of each band in Hz: log-spaced over the audible range so
+/// lows, mids and highs each get a fair share of the wave.
+const VIZ_FREQS: [f32; VIZ_BANDS] = [
+    40.0, 59.0, 87.0, 129.0, 191.0, 282.0, 416.0, 615.0, 909.0, 1343.0, 1985.0, 2934.0, 4335.0,
+    6406.0, 9467.0, 13989.0,
+];
+
+/// Band energy at which a glyph reaches full height. A loud bass note sits
+/// far above it, a whisper below; in between the curve spreads instead of
+/// clamping, which is what makes music *readable* in one row of glyphs.
+const VIZ_GAIN: f32 = 24.0;
 
 /// Resonator damping: closer to 1 means a narrower, more selective band.
 const DAMPING: f32 = 0.985;
@@ -160,7 +169,9 @@ impl VizTap {
         self.since += 1;
         if self.since >= VIZ_PUBLISH {
             self.since = 0;
-            let bands = self.bands.map(|b| (b.env.sqrt() * 0.55).clamp(0.0, 1.0));
+            let bands = self
+                .bands
+                .map(|b| (b.env / VIZ_GAIN).sqrt().clamp(0.0, 1.0));
             if let Ok(mut g) = self.out.lock() {
                 g.bands = bands;
                 g.at = Instant::now();
@@ -923,15 +934,15 @@ mod viz_tests {
     fn a_sine_light_its_own_band() {
         let rate = 16_000u32;
         let mut tap = VizTap::new(Arc::new(Mutex::new(VizShared::default())));
-        // 640 Hz is band 3's centre frequency.
+        // 615 Hz is band 7's centre frequency.
         for n in 0..8_000 {
             let x = (2.0 * std::f32::consts::PI * 640.0 * n as f32 / rate as f32).sin();
             tap.push(x, rate);
         }
         let bands = tap.bands.map(|b| b.env);
         assert!(
-            bands[3] > bands[0] && bands[3] > bands[7] && bands[3] > 0.5,
-            "640 Hz should light band 3, got {bands:?}"
+            bands[7] > bands[0] && bands[7] > bands[15] && bands[7] > 0.5,
+            "640 Hz should light band 7, got {bands:?}"
         );
     }
 

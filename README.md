@@ -176,13 +176,16 @@ CI runs exactly these scripts, so a green local run means a green CI run.
 ## Extras
 
 **Header equalizer** — while something plays, a little wave of block glyphs
-(▁▂▄▆█) dances in the clear space at the top middle of the screen, reacting
-to the music: every sample that reaches the sound device feeds eight
-resonator bands (80 Hz … 10 kHz), so bass thumps light the left bands and
-cymbals the right. It only appears in clear space — if the tab titles or the
-shuffle/repeat/volume indicators own those cells, the wave disappears
-instead of overlapping them. With no sound device (or `KKMP_NO_AUDIO=1`) a
-synthetic wave keeps it moving.
+(▁▂▃▄▅▆█) dances in the clear space at the top middle of the screen,
+reacting to the music: every sample that reaches the sound device feeds
+sixteen resonator bands log-spaced from 40 Hz to 14 kHz, so bass thumps
+light the left end of the wave and cymbals the right, and the saturation
+curve spreads a real mix across the glyph range instead of pinning it.
+The wave wears the cover's dominating colour when art is shown (plain white
+without one), so it belongs to the jacket. It only appears in clear space —
+if the tab titles or the shuffle/repeat/volume indicators own those cells,
+the wave disappears instead of overlapping them. With no sound device (or
+`KKMP_NO_AUDIO=1`) a synthetic wave keeps it moving.
 
 **Archives** — point kkmp at a folder with `.zip` or `.rar` files and their
 audio entries show up as ordinary tracks, read in place with nothing extracted

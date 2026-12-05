@@ -25,6 +25,9 @@ use crate::archive;
 pub struct Cover {
     pub mime: String,
     pub data: Vec<u8>,
+    /// The jacket's dominating colour, decoded once at load and cached: the
+    /// header equalizer borrows it so the wave belongs to the art.
+    pub dominant: Option<[u8; 3]>,
 }
 
 /// Refuse absurd "covers" - a corrupted length field must not allocate GBs.
@@ -36,6 +39,48 @@ const SCAN_CAP: u64 = 512 << 10;
 /// Extract the embedded cover of a track, on disk or inside a zip. Returns
 /// `None` when there is none, the format is unsupported, or the file cannot
 /// be read.
+impl Cover {
+    /// Assemble from raw encoded bytes, decoding the dominant colour once so
+    /// the draw path never touches the image again.
+    pub fn new(mime: String, data: Vec<u8>) -> Self {
+        let dominant = dominant_color(&data);
+        Self {
+            mime,
+            data,
+            dominant,
+        }
+    }
+}
+
+/// The jacket's dominating colour: the mean of the most saturated quarter of
+/// its pixels. A grey or black background must not drag "the colour" into
+/// mud; the loud accent is what the eye calls dominant. None when the bytes
+/// do not decode.
+fn dominant_color(data: &[u8]) -> Option<[u8; 3]> {
+    let img = image::load_from_memory(data).ok()?;
+    let rgb = img
+        .resize_exact(16, 16, image::imageops::FilterType::Triangle)
+        .to_rgb8();
+    let mut scored: Vec<(u8, [u8; 3])> = rgb
+        .pixels()
+        .map(|p| {
+            let c = p.0;
+            let mx = c[0].max(c[1]).max(c[2]);
+            let mn = c[0].min(c[1]).min(c[2]);
+            (mx - mn, [c[0], c[1], c[2]])
+        })
+        .collect();
+    scored.sort_by_key(|(sat, _)| std::cmp::Reverse(*sat));
+    let top = (scored.len() / 4).max(1);
+    let n = top as f32;
+    let sum = |i: usize| scored[..top].iter().map(|(_, c)| c[i] as f32).sum::<f32>();
+    Some([
+        (sum(0) / n).round() as u8,
+        (sum(1) / n).round() as u8,
+        (sum(2) / n).round() as u8,
+    ])
+}
+
 pub fn extract(path: &Path, entry: Option<&str>) -> Option<Cover> {
     let ext = entry
         .and_then(|e| {
@@ -165,10 +210,7 @@ fn standalone_cover(path: &Path, entry: Option<&str>) -> Option<Cover> {
             archive::open_entry(path, &hit.name)
                 .and_then(|mut s| s.read_to_end(&mut data))
                 .ok()?;
-            Some(Cover {
-                mime: mime_for(&ext),
-                data,
-            })
+            Some(Cover::new(mime_for(&ext), data))
         }
         // On disk: same idea over the track's directory.
         None => {
@@ -189,10 +231,7 @@ fn standalone_cover(path: &Path, entry: Option<&str>) -> Option<Cover> {
                 .map(|(_, e)| e.to_ascii_lowercase())
                 .unwrap_or_default();
             let data = std::fs::read(hit.path()).ok()?;
-            Some(Cover {
-                mime: mime_for(&ext),
-                data,
-            })
+            Some(Cover::new(mime_for(&ext), data))
         }
         _ => None,
     }
@@ -301,10 +340,7 @@ fn parse_apic(frame: &[u8]) -> Option<Cover> {
     } else {
         mime
     };
-    Some(Cover {
-        mime,
-        data: data.to_vec(),
-    })
+    Some(Cover::new(mime, data.to_vec()))
 }
 
 fn synchsafe(b: &[u8]) -> u32 {
@@ -360,14 +396,14 @@ fn flac_picture_payload(meta: &[u8]) -> Option<Cover> {
     if data.is_empty() || data.len() > MAX_COVER {
         return None;
     }
-    Some(Cover {
-        mime: if mime.is_empty() {
+    Some(Cover::new(
+        if mime.is_empty() {
             String::from("image/jpeg")
         } else {
             mime
         },
-        data: data.to_vec(),
-    })
+        data.to_vec(),
+    ))
 }
 
 fn be_u32(b: &[u8], at: usize) -> Option<u32> {
@@ -832,10 +868,7 @@ mod tests {
                 image::ImageFormat::Png,
             )
             .unwrap();
-        let cover = Cover {
-            mime: "image/png".into(),
-            data,
-        };
+        let cover = Cover::new("image/png".into(), data);
 
         let full = background_cells(&cover, 1, 1, 1.0).unwrap();
         let dim = background_cells(&cover, 1, 1, 0.5).unwrap();
@@ -849,5 +882,51 @@ mod tests {
             dim[0][0].0, full[0][0].0,
             "the glyph choice must not change"
         );
+    }
+}
+
+#[cfg(test)]
+mod dominant_tests {
+    use super::*;
+
+    fn png(pixels: &[(u8, u8, u8)]) -> Vec<u8> {
+        let w = (pixels.len() as u32).isqrt() + 1;
+        let img = image::RgbImage::from_fn(w, pixels.len() as u32 / w + 1, |x, y| {
+            let i = (y * w + x) as usize;
+            let (r, g, b) = pixels[i.min(pixels.len() - 1)];
+            image::Rgb([r, g, b])
+        });
+        let mut v = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut v), image::ImageFormat::Png)
+            .unwrap();
+        v
+    }
+
+    #[test]
+    fn dominant_picks_the_colourful_accent_over_a_grey_field() {
+        // Half the picture is loud red, half is flat grey.
+        let mut pixels = Vec::new();
+        for _y in 0..8 {
+            for x in 0..8 {
+                if x < 4 {
+                    pixels.push((210, 40, 40));
+                } else {
+                    pixels.push((120, 120, 120));
+                }
+            }
+        }
+        let cover = Cover::new("image/png".into(), png(&pixels));
+        let d = cover.dominant.expect("a decodable picture has a dominant");
+        assert!(
+            d[0] > d[1] + 40 && d[0] > d[2] + 40,
+            "the red accent should dominate, got {d:?}"
+        );
+    }
+
+    #[test]
+    fn garbage_bytes_have_no_dominant() {
+        let cover = Cover::new("image/png".into(), b"not an image".to_vec());
+        assert_eq!(cover.dominant, None);
     }
 }

@@ -936,9 +936,32 @@ fn draw_viz(f: &mut Frame, app: &App, area: Rect) {
     for (i, v) in app.viz.iter().enumerate() {
         let glyph = VIZ_GLYPHS[(v.clamp(0.0, 1.0) * 7.99) as usize];
         if let Some(cell) = buf.cell_mut((x0 + i as u16, 0)) {
-            cell.set_symbol(glyph).set_fg(Color::Green);
+            cell.set_symbol(glyph).set_fg(viz_color(app));
         }
     }
+}
+
+/// The wave wears the cover's dominating colour so it belongs to the art;
+/// with no cover (or none shown) it is plain white. A very dark jacket gets
+/// lifted until the brightest channel is readable against the terminal.
+fn viz_color(app: &App) -> Color {
+    let Some(cover) = app.cover.as_ref().filter(|_| app.show_cover) else {
+        return Color::White;
+    };
+    let Some(d) = cover.dominant else {
+        return Color::White;
+    };
+    let mut c = d;
+    let bright = c[0].max(c[1]).max(c[2]);
+    if bright < 150 {
+        let k = 150.0 / bright.max(1) as f32;
+        c = [
+            ((c[0] as f32) * k).round().clamp(0.0, 255.0) as u8,
+            ((c[1] as f32) * k).round().clamp(0.0, 255.0) as u8,
+            ((c[2] as f32) * k).round().clamp(0.0, 255.0) as u8,
+        ];
+    }
+    Color::Rgb(c[0], c[1], c[2])
 }
 
 fn push_header_hit(area: Rect, hits: &mut HitMap) {
@@ -1513,10 +1536,7 @@ mod tests {
                 image::ImageFormat::Png,
             )
             .unwrap();
-        crate::cover::Cover {
-            mime: "image/png".into(),
-            data,
-        }
+        crate::cover::Cover::new("image/png".into(), data)
     }
 
     fn app_with_cover() -> App {
