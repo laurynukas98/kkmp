@@ -301,3 +301,57 @@ fn long_titles_are_truncated_not_wrapped_over_the_row() {
         );
     }
 }
+
+#[test]
+fn selecting_an_already_visible_row_leaves_the_view_alone() {
+    // Regression: the table state was rebuilt every frame at offset 0, so
+    // ratatui re-scrolled from the top on every draw and pinned the selected
+    // row to the bottom of the window. Wheel-scrolling to a middle row and
+    // clicking it made the whole view jump.
+    let mut a = populated("view-still");
+    let dir = helpers::fixture("view-still");
+    for i in 0..60 {
+        a.playlist.add(track(
+            &dir,
+            &format!("t{i:03}.mp3"),
+            &format!("Song {i}"),
+            "Artist",
+            60,
+        ));
+    }
+    a.rebuild_rows();
+
+    // Wheel down until row 50 is on screen: the first draw scrolls the bare
+    // minimum to bring it into view.
+    a.track_state.select(Some(50));
+    render(&mut a, 100, 30);
+    let scrolled = a.track_offset;
+    assert!(scrolled > 0, "row 50 should have needed scrolling to");
+
+    // A click on a row that is already visible must not move the view.
+    a.track_state.select(Some(45));
+    render(&mut a, 100, 30);
+    assert_eq!(
+        a.track_offset, scrolled,
+        "a mid-list selection must leave the scroll where the user put it"
+    );
+}
+
+#[test]
+fn the_playlists_list_keeps_its_scroll_too() {
+    let mut a = app("playlist-scroll");
+    a.tab = Tab::Playlists;
+    // The tab renders its cached metadata rows, one per saved playlist.
+    for i in 0..40 {
+        a.playlist_meta
+            .push((format!("pl{i:02}"), 3, std::time::Duration::from_secs(60)));
+    }
+    a.playlists_state.select(Some(35));
+    render(&mut a, 100, 30);
+    let scrolled = a.playlist_offset;
+    assert!(scrolled > 0, "row 35 should have needed scrolling to");
+
+    a.playlists_state.select(Some(30));
+    render(&mut a, 100, 30);
+    assert_eq!(a.playlist_offset, scrolled);
+}

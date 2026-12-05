@@ -574,7 +574,10 @@ fn draw_playlists(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap) {
     // The same selection band as the two table sections: the dark strip, not
     // a brighter grey, so moving around feels identical in all three lists.
     let list = List::new(items).highlight_style(Style::default().bg(strip()));
-    let mut st = ListState::default();
+    // The offset survives between frames: ratatui scrolls a list only as
+    // far as the selection needs, so a click on an already-visible row
+    // leaves the view exactly where the user put it.
+    let mut st = ListState::default().with_offset(app.playlist_offset);
     st.select(app.playlists_state.selected());
     f.render_stateful_widget(
         list.block(Block::default().borders(Borders::ALL).title(title)),
@@ -584,6 +587,7 @@ fn draw_playlists(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap) {
     if let Some(i) = st.selected() {
         app.playlists_state.select(Some(i));
     }
+    app.playlist_offset = st.offset();
     push_list_rows(area, st.offset(), count, hits, HitRow::Playlist);
 }
 
@@ -664,7 +668,8 @@ fn draw_tracks(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap) {
     );
     let table = track_table(rows, title, backdrop);
 
-    let mut st = ratatui::widgets::TableState::default();
+    // Same offset-for-life rule as the other two lists: see draw_playlists.
+    let mut st = ratatui::widgets::TableState::default().with_offset(app.track_offset);
     st.select(app.track_state.selected());
     f.render_stateful_widget(table, area, &mut st);
     if let Some(i) = st.selected() {
@@ -844,12 +849,14 @@ fn draw_now_list(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap) {
     );
     let table = track_table(rows, title, backdrop);
 
-    let mut st = ratatui::widgets::TableState::default();
+    // Same offset-for-life rule as the other two lists: see draw_playlists.
+    let mut st = ratatui::widgets::TableState::default().with_offset(app.now_offset);
     st.select(app.now_state.selected());
     f.render_stateful_widget(table, area, &mut st);
     if let Some(i) = st.selected() {
         app.now_state.select(Some(i));
     }
+    app.now_offset = st.offset();
     push_list_rows(area, st.offset(), app.playlist.len(), hits, HitRow::Now);
 }
 

@@ -95,7 +95,11 @@ pub struct App {
     pub input: String,
 
     pub track_state: ListState,
+    /// Scroll offsets of the three lists, kept between frames so a click or
+    /// a wheel notch on an already-visible row never snaps the view.
     pub track_offset: usize,
+    pub playlist_offset: usize,
+    pub now_offset: usize,
     /// Click targets for the current frame, rebuilt by ui::draw.
     pub hits: HitMap,
     /// Last pointer position, so hover survives redraws.
@@ -179,6 +183,8 @@ impl App {
             input: String::new(),
             track_state: ListState::default(),
             track_offset: 0,
+            playlist_offset: 0,
+            now_offset: 0,
             hits: HitMap::default(),
             mouse_pos: None,
             hover: None,
@@ -277,6 +283,8 @@ impl App {
                 self.now_state
                     .select(if count == 0 { None } else { Some(0) });
                 self.track_offset = 0;
+                self.playlist_offset = 0;
+                self.now_offset = 0;
                 self.dirty = false;
                 self.rebuild_rows();
                 self.status = format!("Loaded {name} ({count} tracks)");
