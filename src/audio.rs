@@ -39,8 +39,9 @@ pub enum Cmd {
         path: PathBuf,
         entry: Option<String>,
         paused: bool,
-        /// Start offset into a shared album image (cue-sheet pseudo-track).
-        offset_ms: Option<u64>,
+        /// The slice of a shared album image this track owns (cue-sheet
+        /// pseudo-track): where it starts and, when known, where it ends.
+        span: Option<ImageSpan>,
     },
     Pause,
     Resume,
@@ -249,24 +250,43 @@ impl<S: rodio::source::Source<Item = f32>> rodio::source::Source for VizSource<S
     }
 }
 
-/// Drops the first `offset_ms` of a shared album image so a cue-sheet
-/// pseudo-track starts mid-image. Positions and durations stay relative to
-/// the track: the sink counts pulled samples, and seeks are re-based onto the
-/// image before the offset.
+/// Owns one slice of a shared album image for a cue-sheet pseudo-track:
+/// drops the audio before `start_ms`, stops at `end_ms`, and keeps every
+/// position and seek relative to the track. Without the stop the image's
+/// remaining tracks would keep playing after this one is over.
 struct SkipSource<S: rodio::source::Source<Item = f32>> {
     inner: S,
     /// Interleaved samples to discard before the first one the device hears.
     skip: usize,
+    /// Interleaved samples after which the pseudo-track is over.
+    end: Option<usize>,
+    /// Absolute position in the image, in interleaved samples.
+    pos: usize,
     skip_dur: Duration,
+    skip_ms: u64,
+    /// The track's own length, when the span says where it ends.
+    span_dur: Option<Duration>,
 }
 
 impl<S: rodio::source::Source<Item = f32>> SkipSource<S> {
-    fn new(inner: S, offset_ms: u64) -> Self {
-        let frames = (offset_ms.saturating_mul(inner.sample_rate() as u64) / 1000) as usize;
+    fn new(inner: S, span: ImageSpan) -> Self {
+        let rate = inner.sample_rate() as u64;
+        let ch = inner.channels() as usize;
+        let frames = |ms: u64| (ms.saturating_mul(rate) / 1000) as usize * ch;
+        let start = frames(span.start_ms);
+        let end = span.end_ms.map(frames);
+        let span_dur = span
+            .end_ms
+            .map(|e| Duration::from_millis(e.saturating_sub(span.start_ms)));
         Self {
-            skip: frames.saturating_mul(inner.channels() as usize),
             inner,
-            skip_dur: Duration::from_millis(offset_ms),
+            skip: start,
+            end,
+            // Nothing consumed yet: the skip loop walks pos up to `start`.
+            pos: 0,
+            skip_dur: Duration::from_millis(span.start_ms),
+            skip_ms: span.start_ms,
+            span_dur,
         }
     }
 }
@@ -278,8 +298,14 @@ impl<S: rodio::source::Source<Item = f32>> Iterator for SkipSource<S> {
         while self.skip > 0 {
             self.skip -= 1;
             self.inner.next()?;
+            self.pos += 1;
         }
-        self.inner.next()
+        if self.end.is_some_and(|end| self.pos >= end) {
+            return None;
+        }
+        let x = self.inner.next()?;
+        self.pos += 1;
+        Some(x)
     }
 }
 
@@ -294,12 +320,23 @@ impl<S: rodio::source::Source<Item = f32>> rodio::source::Source for SkipSource<
         self.inner.sample_rate()
     }
     fn total_duration(&self) -> Option<Duration> {
-        self.inner
-            .total_duration()
-            .map(|d| d.saturating_sub(self.skip_dur))
+        match self.span_dur {
+            Some(d) => Some(d),
+            None => self
+                .inner
+                .total_duration()
+                .map(|d| d.saturating_sub(self.skip_dur)),
+        }
     }
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
-        self.inner.try_seek(pos + self.skip_dur)
+        let ms = pos.as_millis() as u64 + self.skip_ms;
+        self.inner.try_seek(pos + self.skip_dur)?;
+        // The seek lands inside the track already: the pre-roll discard is
+        // spent, and replaying it would skip twice.
+        self.skip = 0;
+        self.pos = (ms.saturating_mul(self.inner.sample_rate() as u64) / 1000) as usize
+            * self.inner.channels() as usize;
+        Ok(())
     }
 }
 
@@ -315,9 +352,18 @@ enum Phase {
     Load(LoadedTrack),
 }
 
-/// A file on disk, or a named entry inside a zip/rar archive, plus the start
-/// offset when the track is a cue-sheet pseudo-track of a shared image.
-type LoadedTrack = (PathBuf, Option<String>, Option<u64>);
+/// The slice of a shared album image a pseudo-track owns. The image keeps
+/// going after `end_ms`; the pseudo-track stops there, and rodio's Finished
+/// event then advances the queue on time instead of at the image's end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSpan {
+    pub start_ms: u64,
+    pub end_ms: Option<u64>,
+}
+
+/// A file on disk, or a named entry inside a zip/rar archive, plus the image
+/// slice when the track is a cue-sheet pseudo-track of a shared image.
+type LoadedTrack = (PathBuf, Option<String>, Option<ImageSpan>);
 
 /// Handle to the audio worker. The worker owns the `OutputStream` (which is
 /// `!Send`) and the `Sink`; the UI only touches atomics and channels.
@@ -490,14 +536,14 @@ impl Audio {
         let _ = self.tx.send(cmd);
     }
 
-    pub fn play(&self, path: PathBuf, entry: Option<String>, offset_ms: Option<u64>) {
-        self.play_inner(path, entry, false, offset_ms);
+    pub fn play(&self, path: PathBuf, entry: Option<String>, span: Option<ImageSpan>) {
+        self.play_inner(path, entry, false, span);
     }
 
     /// Queue a track but keep it paused - used when restoring a session that
     /// was paused, so nothing is heard until the user presses play.
-    pub fn play_paused(&self, path: PathBuf, entry: Option<String>, offset_ms: Option<u64>) {
-        self.play_inner(path, entry, true, offset_ms);
+    pub fn play_paused(&self, path: PathBuf, entry: Option<String>, span: Option<ImageSpan>) {
+        self.play_inner(path, entry, true, span);
     }
 
     fn play_inner(
@@ -505,7 +551,7 @@ impl Audio {
         path: PathBuf,
         entry: Option<String>,
         paused: bool,
-        offset_ms: Option<u64>,
+        span: Option<ImageSpan>,
     ) {
         if self.simulated {
             let mut sim = self.sim.lock().unwrap();
@@ -523,7 +569,7 @@ impl Audio {
             path,
             entry,
             paused,
-            offset_ms,
+            span,
         });
     }
 
@@ -757,13 +803,13 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
                     None => Phase::Idle,
                 };
             }
-            Phase::Load((path, entry, offset_ms)) => {
+            Phase::Load((path, entry, span)) => {
                 // From here until the source is appended the track is loading:
                 // a solid 7z entry can take seconds to decompress.
                 shared.loading.store(true, Ordering::SeqCst);
                 match open_decoder(&path, entry.as_deref()) {
                     Some(dec) => {
-                        current = Some((path, entry, offset_ms));
+                        current = Some((path, entry, span));
                         // Pause *before* appending, not after: a fresh rodio
                         // sink starts in the playing state, and between the
                         // append and the step-4 sync below the device could
@@ -776,11 +822,10 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
                         // A cue-sheet pseudo-track starts mid-image: drop the
                         // audio before its offset so the first sample heard is
                         // the track's, not the album's.
-                        let source: Box<dyn rodio::source::Source<Item = f32> + Send> =
-                            match offset_ms {
-                                Some(ms) if ms > 0 => Box::new(SkipSource::new(dec, ms)),
-                                _ => Box::new(dec),
-                            };
+                        let source: Box<dyn rodio::source::Source<Item = f32> + Send> = match span {
+                            Some(sp) if sp.start_ms > 0 => Box::new(SkipSource::new(dec, sp)),
+                            _ => Box::new(dec),
+                        };
                         sink.append(VizSource {
                             inner: source,
                             tap: VizTap::new(shared.viz.clone()),
@@ -869,7 +914,7 @@ fn handle_cmd(
             path,
             entry,
             paused,
-            offset_ms,
+            span,
         } => {
             // The flag travels with the command and is applied *here*, before
             // any decoding: a pause that arrives as a separate command could
@@ -887,10 +932,10 @@ fn handle_cmd(
             if current.is_some() {
                 // Stop the old track first, then load the new one.
                 *phase = Phase::Flush {
-                    then: Some((path.clone(), entry.clone(), offset_ms)),
+                    then: Some((path.clone(), entry.clone(), span)),
                 };
             } else {
-                *phase = Phase::Load((path, entry, offset_ms));
+                *phase = Phase::Load((path, entry, span));
             }
             false
         }
@@ -940,11 +985,11 @@ fn open_decoder(path: &Path, entry: Option<&str>) -> Option<crate::decode::FileS
 mod tests {
     use super::*;
 
-    /// A cue-sheet pseudo-track starts mid-image: the source drops the audio
-    /// before its offset and reports durations/positions relative to the
-    /// track, not the album.
+    /// A cue-sheet pseudo-track owns a slice of the image: it starts mid-image
+    /// and, crucially, stops where the sheet says - the image's remaining
+    /// tracks must not keep playing after it.
     #[test]
-    fn skip_source_drops_the_offset_and_rebases_durations() {
+    fn skip_source_drops_the_offset_and_stops_at_the_span_end() {
         use rodio::source::Source as _;
         struct Mock {
             data: Vec<f32>,
@@ -978,22 +1023,53 @@ mod tests {
                 Ok(())
             }
         }
-
-        let mock = Mock {
+        let mock = || Mock {
             data: (0..4 * 44_100).map(|i| i as f32).collect(),
             pos: 0,
         };
-        let mut s = SkipSource::new(mock, 1_000);
-        // One second of a four second image is gone before the first sample.
-        assert_eq!(s.next(), Some(44_100.0));
+
+        // Track two of four seconds: starts at 1 s, ends at 3 s.
+        let mut s = SkipSource::new(
+            mock(),
+            ImageSpan {
+                start_ms: 1_000,
+                end_ms: Some(3_000),
+            },
+        );
+        assert_eq!(
+            s.next(),
+            Some(44_100.0),
+            "one second of image is gone first"
+        );
         assert_eq!(
             s.total_duration(),
-            Some(Duration::from_secs(3)),
-            "the track is three minutes... three seconds long"
+            Some(Duration::from_secs(2)),
+            "the track is its own length, not the image's"
         );
-        // A seek is relative to the track: 1 s in means 2 s into the image.
-        s.try_seek(Duration::from_secs(1)).unwrap();
-        assert_eq!(s.next(), Some(88_200.0));
+        for _ in 0..88_199 {
+            assert!(s.next().is_some(), "the track plays its two seconds");
+        }
+        assert!(
+            s.next().is_none(),
+            "the image's remaining tracks must not keep playing"
+        );
+
+        // Seeks stay relative to the track, including past its end.
+        let mut s = SkipSource::new(
+            mock(),
+            ImageSpan {
+                start_ms: 1_000,
+                end_ms: Some(3_000),
+            },
+        );
+        s.try_seek(Duration::from_millis(500)).unwrap();
+        assert_eq!(
+            s.next(),
+            Some(66_150.0),
+            "0.5 s in means 1.5 s into the image"
+        );
+        s.try_seek(Duration::from_millis(2_500)).unwrap();
+        assert!(s.next().is_none(), "past the span's end there is nothing");
     }
 
     /// A `Seek` and a `Stop` can land in the same worker tick (the `try_recv`
@@ -1059,7 +1135,7 @@ mod tests {
                 path,
                 entry: None,
                 paused: false,
-                offset_ms: None,
+                span: None,
             },
             &mut phase,
             &mut current,
@@ -1085,7 +1161,7 @@ mod tests {
                 path: PathBuf::from("/music/a.mp3"),
                 entry: None,
                 paused: true,
-                offset_ms: None,
+                span: None,
             },
             &mut phase,
             &mut current,

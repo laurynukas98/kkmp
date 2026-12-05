@@ -319,3 +319,61 @@ fn stop_then_immediate_play_keeps_the_playing_index() {
     );
     audio.stop();
 }
+
+/// The user-visible bug this pins: a cue pseudo-track must play only its own
+/// slice of the shared image. Without the span the image's next songs keep
+/// playing after this one is over, and a later track can be heard from the
+/// image's zero mark. Real sink only: the simulated transport ignores spans.
+#[test]
+fn a_cue_pseudo_track_stops_at_its_span_end_not_the_image_end() {
+    let _serial = helpers::audio_lock();
+    let dir = fixture("cue-span");
+    let wav = dir.join("image.wav");
+    write_wav(&wav, 8.0);
+    std::fs::write(
+        dir.join("image.cue"),
+        "TITLE \"Al\"\nFILE \"image.wav\" WAVE\n TRACK 01 AUDIO\n  INDEX 01 00:00:00\n TRACK 02 AUDIO\n  INDEX 01 00:02:00\n TRACK 03 AUDIO\n  INDEX 01 00:04:00\n",
+    )
+    .unwrap();
+    let tracks = music_player::scanner::scan_dir(&dir, 1);
+    assert_eq!(tracks.len(), 3, "the sheet splits the image");
+    let mid = &tracks[1];
+    assert_eq!(mid.start_offset_ms, Some(2_000));
+
+    let audio = Audio::open();
+    if audio.simulated {
+        return; // wall-clock transport: nothing decodes, nothing to prove
+    }
+    audio.set_volume(0.05);
+    audio.play(
+        wav.clone(),
+        None,
+        Some(music_player::audio::ImageSpan {
+            start_ms: 2_000,
+            end_ms: Some(4_000),
+        }),
+    );
+
+    let start = Instant::now();
+    let mut max_pos = Duration::ZERO;
+    let mut finished = false;
+    while start.elapsed() < Duration::from_secs(12) {
+        let pos = audio.position();
+        if pos > max_pos {
+            max_pos = pos;
+        }
+        for ev in audio.poll_events() {
+            if matches!(ev, Event::Finished { .. }) {
+                finished = true;
+            }
+        }
+        if finished {
+            break;
+        }
+    }
+    assert!(finished, "the track ends on its own");
+    assert!(
+        max_pos < Duration::from_secs(3),
+        "the track ended at its two-second sheet end, not at 4 s into the image: {max_pos:?}"
+    );
+}

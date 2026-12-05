@@ -1424,11 +1424,18 @@ impl App {
         self.cover = crate::cover::extract(&path, entry.as_deref());
         self.cover_bg = None;
         // play() resets the simulated clock, so the duration has to be set after.
-        let offset = self.playlist.tracks[idx].start_offset_ms;
+        // A cue-sheet pseudo-track owns a slice of the image: starting there
+        // and stopping at the sheet's end, not at the image's end.
+        let span = self.playlist.tracks[idx]
+            .start_offset_ms
+            .map(|off| crate::audio::ImageSpan {
+                start_ms: off,
+                end_ms: self.playlist.tracks[idx].duration_ms.map(|d| off + d),
+            });
         if paused {
-            self.audio.play_paused(path, entry, offset);
+            self.audio.play_paused(path, entry, span);
         } else {
-            self.audio.play(path, entry, offset);
+            self.audio.play(path, entry, span);
         }
         self.audio.set_sim_duration(self.duration_of(idx));
         self.sync_selection_to_now_playing();
