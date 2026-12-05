@@ -83,6 +83,7 @@ Press `?` in the app at any time for the full overlay.
 | --- | --- |
 | `space` / `c` | play / pause |
 | `n` / `.` · `p` / `,` | next / previous (restarts the track if >3s in) |
+| `s` | stop playback |
 | `left` / `right`, `b` / `f` | seek ∓ one step |
 | `t` | focus the seek bar (`a`/`d` nudge, `Home`/`End` jump, `Esc` back) |
 | `S` · `r` | shuffle on/off · cycle repeat off → all → one |
@@ -159,6 +160,10 @@ has no random access.)
 `cover.jpg` next to the track is painted as a dimmed backdrop behind the track
 list, using colored block characters so it works in any terminal. `v` toggles
 it.
+
+**Window title** — the terminal tab/window title follows the playing track:
+`Artist - Title`, or just the title when there is no artist tag, and `kkmp`
+when nothing is loaded.
 
 ## License
 

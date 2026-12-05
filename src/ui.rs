@@ -1137,6 +1137,7 @@ fn help_lines() -> Vec<Line<'static>> {
         ("space / c", "play or pause"),
         ("n / .", "next track"),
         ("p / ,", "previous track (restarts if >3s in)"),
+        ("s", "stop playback"),
         ("left / right, b / f", "seek -+10s"),
         (
             "t",

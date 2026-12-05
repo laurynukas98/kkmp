@@ -545,6 +545,22 @@ impl App {
             .and_then(|i| self.playlist.tracks.get(i))
     }
 
+    /// Terminal window title: the loaded track as "Artist - Title", just the
+    /// title when there is no artist tag, and the app name when nothing is
+    /// loaded. Painted into the terminal by `run_tui` whenever it changes.
+    pub fn window_title(&self) -> String {
+        match self.current_track() {
+            Some(t) => {
+                let title = t.display_title();
+                match t.artist.as_deref().map(str::trim) {
+                    Some(a) if !a.is_empty() => format!("{a} - {title}"),
+                    _ => title,
+                }
+            }
+            None => "kkmp".into(),
+        }
+    }
+
     pub fn selected_track(&self) -> Option<usize> {
         self.track_state
             .selected()
@@ -1353,7 +1369,7 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
     use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event as CEvent};
     use crossterm::execute;
     use crossterm::terminal::{
-        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle,
     };
     use ratatui::backend::CrosstermBackend;
     use ratatui::Terminal;
@@ -1368,6 +1384,9 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
     let mut terminal = Terminal::new(backend).map_err(crate::error::Error::Io)?;
 
     let frame_target = Duration::from_millis(120);
+    // Window title follows the playing track; only repaint when it changes so
+    // terminals are not spammed with escape sequences every frame.
+    let mut last_title = String::new();
     let result = (|| -> std::result::Result<(), crate::error::Error> {
         let mut last_draw = std::time::Instant::now();
         let mut need_draw = true;
@@ -1390,6 +1409,11 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
                     _ => {}
                 }
             }
+            let title = app.window_title();
+            if title != last_title {
+                execute!(out, SetTitle(title.clone())).ok();
+                last_title = title;
+            }
             app.tick();
         }
         Ok(())
@@ -1398,6 +1422,8 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
     disable_raw_mode().ok();
     execute!(std::io::stdout(), DisableMouseCapture).ok();
     execute!(std::io::stdout(), LeaveAlternateScreen).ok();
+    // Leave the terminal back at its plain name instead of a stale song title.
+    execute!(std::io::stdout(), SetTitle("kkmp".to_string())).ok();
     app.audio.stop();
     result
 }
@@ -1495,6 +1521,11 @@ impl App {
                 KeyCode::Home => self.seek_to_fraction(0.0),
                 KeyCode::End => self.seek_to_fraction(1.0),
                 KeyCode::Char(' ') => self.toggle_play(),
+                // Transport stays global even while the seek bar owns the
+                // horizontal keys.
+                KeyCode::Char('n') | KeyCode::Char(']') => self.next_track(),
+                KeyCode::Char('p') | KeyCode::Char('[') => self.previous_track(),
+                KeyCode::Char('s') => self.stop(),
                 _ => {}
             }
             return;
@@ -1562,6 +1593,10 @@ impl App {
             }
             KeyCode::Char('p') | KeyCode::Char('[') => {
                 self.previous_track();
+                return;
+            }
+            KeyCode::Char('s') => {
+                self.stop();
                 return;
             }
             KeyCode::Char('q') => {
