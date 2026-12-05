@@ -134,7 +134,7 @@ Press `:` to open the command line (`:help` lists everything). The common ones:
 
 ## How the tabs work
 
-- **Playlists** — your saved playlists. `enter` opens one.
+- **Playlists** — your saved playlists.
 - **Tracks** — the playlist you're working on: filter, reorder, remove, add.
   `enter` plays a track and adopts that playlist for playback.
 - **Now Playing** — always the playlist that is actually playing, no matter
@@ -153,16 +153,6 @@ it with `:save` / `w` / `--new` and it joins the autosaved world. There is no
 undo: an edit is permanent once made.
 Use `--config <dir>` for separate libraries.
 
-## No sound?
-
-kkmp never crashes without an audio device — it says so on screen and simulates
-the transport so you can still use the interface. If you expected sound:
-
-1. `aplay -l` — does the system see a card?
-2. Try another player (`aplay /usr/share/sounds/freedesktop/stereo/complete.oga`).
-3. `M` mutes — press it again to unmute.
-4. `KKMP_NO_AUDIO=1` forces silent mode on purpose; unset it for real playback.
-
 ## Development
 
 ```bash
@@ -172,45 +162,6 @@ the transport so you can still use the interface. If you expected sound:
 ```
 
 CI runs exactly these scripts, so a green local run means a green CI run.
-
-## Extras
-
-**Header equalizer** — while something plays, a little wave of block glyphs
-(▁▂▃▄▅▆█) dances in the clear space at the top middle of the screen,
-reacting to the music: every sample that reaches the sound device feeds
-sixteen resonator bands log-spaced from 40 Hz to 14 kHz, so bass thumps
-light the left end of the wave and cymbals the right. Music carries far
-more energy in the bass than in the treble, so a band's glyph is measured
-against its own recent peak (a few-second memory) rather than in absolute
-levels, and gated by silence: without that, a bass-heavy mix pins the left
-half of the wave for the whole track; with it, every stretch of the wave
-shows how loud that band is right now compared to its recent self.
-The wave is drawn in plain white, which reads best against both dark and
-bright jackets. It only appears in clear space —
-if the tab titles or the shuffle/repeat/volume indicators own those cells,
-the wave disappears instead of overlapping them. With no sound device (or
-`KKMP_NO_AUDIO=1`) a synthetic wave keeps it moving.
-
-**Archives** — point kkmp at a folder with `.zip` or `.rar` files and their
-audio entries show up as ordinary tracks, read in place with nothing extracted
-to disk. (RAR entries are decompressed into memory one at a time — the format
-has no random access.)
-
-**Cover art** — embedded art (ID3, FLAC pictures, vorbis comments) or a
-`cover.jpg` next to the track is painted as a dimmed backdrop behind the track
-list, using colored block characters so it works in any terminal. `v` toggles
-it.
-
-**Window title** — the terminal tab/window title follows the playing track:
-`Artist - Title`, or just the title when there is no artist tag, and `kkmp`
-when nothing is loaded.
-
-**Resume** — kkmp remembers where it stopped: playlist, track, position,
-volume, shuffle, repeat and play/pause state, saved to
-`~/.config/kkmp/session.json` while it runs and on exit. Relaunch `kkmp` with
-no arguments and it picks up right there (paused sessions come back paused).
-Explicit `--load` / folder arguments always win over the saved session; the
-file is best-effort, so a corrupted one just means a fresh start.
 
 ## License
 
