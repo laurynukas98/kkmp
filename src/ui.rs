@@ -2,8 +2,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, Clear, Gauge, List, ListItem, ListState, Paragraph, Row, Table, Tabs,
-    Wrap,
+    Block, Borders, Cell, Clear, Gauge, List, ListItem, ListState, Paragraph, Row, Table, Wrap,
 };
 use ratatui::Frame;
 
@@ -145,37 +144,56 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
         (area, Rect::default())
     };
 
-    // Hit rects for the tab titles: the Tabs widget lays them out left to
-    // right separated by the one-column divider, so the offsets are plain
-    // cumulative title widths.
+    // Hit rects for the tab titles: laid out left to right separated by the
+    // one-column divider, so the offsets are plain cumulative title widths.
+    // Computed before painting, because the hover underline is decided while
+    // building the spans below - the generic hover re-derivation at the end
+    // of draw() would lag a frame.
+    let mut tab_rects: Vec<Rect> = Vec::new();
     if left.width > 0 {
         let mut x = left.x;
         for t in Tab::ALL {
             let w = t.title().chars().count() as u16;
-            hits.push(
-                Rect {
-                    x,
-                    y: area.y,
-                    width: w,
-                    height: 1,
-                },
-                Hit::Tab(t),
-            );
+            tab_rects.push(Rect {
+                x,
+                y: area.y,
+                width: w,
+                height: 1,
+            });
+            hits.push(tab_rects.last().copied().unwrap(), Hit::Tab(t));
             x += w + 1;
         }
     }
+    let hovered_tab = app.mouse_pos.and_then(|(x, y)| {
+        tab_rects
+            .iter()
+            .position(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
+            .map(|i| Tab::ALL[i])
+    });
 
-    let tabs = Tabs::new(Tab::ALL.iter().map(|t| t.title()))
-        .select(sel)
-        .style(Style::default().fg(Color::DarkGray))
-        .highlight_style(
+    // Hand-built instead of the Tabs widget: Tabs has no per-tab style, and
+    // the hover underline has to land on a single title. The one-column
+    // divider between titles is a plain space, so its style never shows.
+    let mut spans: Vec<Span> = Vec::new();
+    for (i, t) in Tab::ALL.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw(" "));
+        }
+        let mut style = if i == sel {
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-        .divider(" ");
-    f.render_widget(tabs, left);
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        // Same hover cue as every other clickable: a plain underline.
+        if hovered_tab == Some(*t) {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        spans.push(Span::styled(t.title().to_string(), style));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), left);
 
     if right.width > 0 {
         // Right-aligned: the text ends at the rect's right edge, so its start
@@ -1453,6 +1471,44 @@ mod tests {
         app.mouse_pos = Some((50, 6));
         term.draw(|f| super::draw(f, &mut app)).unwrap();
         assert_eq!(app.hover, Some(Hit::TrackRow(1)));
+    }
+
+    #[test]
+    fn hovering_a_tab_underlines_it() {
+        let mut app = app_with_cover();
+        // " Tracks " lives at cols 12..20 of the header row.
+        app.mouse_pos = Some((14, 0));
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(app.hover, Some(Hit::Tab(Tab::Tracks)));
+        let buf = term.backend().buffer();
+        assert!(
+            buf.cell((14u16, 0u16))
+                .unwrap()
+                .modifier
+                .contains(Modifier::UNDERLINED),
+            "hovered tab title should be underlined"
+        );
+        // A different tab (" Playlists " at cols 0..11) is untouched.
+        assert!(
+            !buf.cell((3u16, 0u16))
+                .unwrap()
+                .modifier
+                .contains(Modifier::UNDERLINED),
+            "only the hovered title is underlined"
+        );
+        // Moving away clears the underline on the next draw.
+        app.mouse_pos = Some((50, 5));
+        term.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(app.hover, Some(Hit::TrackRow(0)));
+        let buf = term.backend().buffer();
+        assert!(
+            !buf.cell((14u16, 0u16))
+                .unwrap()
+                .modifier
+                .contains(Modifier::UNDERLINED),
+            "the underline follows the pointer"
+        );
     }
 
     #[test]
