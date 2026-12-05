@@ -823,8 +823,11 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
                         // audio before its offset so the first sample heard is
                         // the track's, not the album's.
                         let source: Box<dyn rodio::source::Source<Item = f32> + Send> = match span {
-                            Some(sp) if sp.start_ms > 0 => Box::new(SkipSource::new(dec, sp)),
-                            _ => Box::new(dec),
+                            // A span with start 0 still carries an end: the
+                            // first pseudo-track must stop at the sheet's end
+                            // too, so every span gets a SkipSource.
+                            Some(sp) => Box::new(SkipSource::new(dec, sp)),
+                            None => Box::new(dec),
                         };
                         sink.append(VizSource {
                             inner: source,
