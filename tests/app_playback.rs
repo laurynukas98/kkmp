@@ -1444,3 +1444,33 @@ fn shuffle_round_trip_keeps_the_track_actually_playing() {
         "shuffle on again changed the current track"
     );
 }
+
+#[test]
+fn threaded_probe_pass_fills_metadata() {
+    let dir = fixture("probe-threads");
+    for i in 0..40 {
+        helpers::write_wav(&dir.join(format!("t{i}.wav")), 0.5);
+    }
+    let mut a = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        1,
+        true,
+        3,
+        10,
+    );
+    a.add_folder(&dir);
+    assert!(a.probe_running(), "adding with --probe starts the pass");
+    for _ in 0..2000 {
+        a.tick();
+        if !a.probe_running() {
+            break;
+        }
+    }
+    assert!(!a.probe_running(), "the metadata pass must finish");
+    let tracks = &a.playlist.tracks;
+    assert_eq!(tracks.len(), 40);
+    assert!(
+        tracks.iter().all(|t| t.duration_ms.is_some()),
+        "every track got its duration from the worker pool"
+    );
+}
