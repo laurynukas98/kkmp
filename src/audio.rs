@@ -20,10 +20,9 @@ const VIZ_FREQS: [f32; VIZ_BANDS] = [
     6406.0, 9467.0, 13989.0,
 ];
 
-/// Band energy at which a glyph reaches full height. A loud bass note sits
-/// far above it, a whisper below; in between the curve spreads instead of
-/// clamping, which is what makes music *readable* in one row of glyphs.
-const VIZ_GAIN: f32 = 24.0;
+/// Peak envelope below which a band counts as silent and its glyph falls
+/// flat, so room noise between tracks does not keep the wave dancing.
+const VIZ_GATE: f32 = 0.03;
 
 /// Resonator damping: closer to 1 means a narrower, more selective band.
 const DAMPING: f32 = 0.985;
@@ -101,6 +100,12 @@ struct Band {
     q1: f32,
     q2: f32,
     env: f32,
+    /// Slow maximum of the envelope: what each band has been sounding at
+    /// recently. Levels are measured against it, not in absolute terms, so
+    /// a bass-heavy mix cannot pin the left half of the wave for ever.
+    peak: f32,
+    /// Per-sample decay of the peak memory, set from the device rate.
+    peak_decay: f32,
 }
 
 impl Band {
@@ -112,18 +117,25 @@ impl Band {
             q1: 0.0,
             q2: 0.0,
             env: 0.0,
+            peak: 0.0,
+            peak_decay: 1.0,
         }
     }
 
     fn tune(&mut self, rate: u32) {
         let theta = 2.0 * std::f32::consts::PI * self.freq / rate as f32;
         self.coef = 2.0 * DAMPING * theta.cos();
+        // The peak memory forgets itself over a few seconds: long enough to
+        // read as "how loud has this band been", short enough to follow a
+        // song's moods.
+        self.peak_decay = (-0.25 / rate as f32).exp();
     }
 
     fn reset(&mut self) {
         self.q1 = 0.0;
         self.q2 = 0.0;
         self.env = 0.0;
+        self.peak = 0.0;
     }
 }
 
@@ -165,13 +177,21 @@ impl VizTap {
             b.q1 = y;
             // Envelope follower: instant attack, ~125 ms release.
             b.env = (b.env * (-8.0 / rate as f32).exp()).max(y.abs());
+            // The peak memory is what each glyph is measured against, so no
+            // band can pin the wave in absolute terms.
+            b.peak = b.env.max(b.peak * b.peak_decay);
         }
         self.since += 1;
         if self.since >= VIZ_PUBLISH {
             self.since = 0;
-            let bands = self
-                .bands
-                .map(|b| (b.env / VIZ_GAIN).sqrt().clamp(0.0, 1.0));
+            // A band's glyph shows how loud it is right now relative to its
+            // own recent self, gated by silence: absolute levels would pin
+            // the bass bands for the whole track.
+            let bands = self.bands.map(|b| {
+                let rel = (b.env / b.peak.max(1e-5)).sqrt();
+                let gate = (b.peak / VIZ_GATE).clamp(0.0, 1.0);
+                (rel * gate).clamp(0.0, 1.0)
+            });
             if let Ok(mut g) = self.out.lock() {
                 g.bands = bands;
                 g.at = Instant::now();
@@ -943,6 +963,36 @@ mod viz_tests {
         assert!(
             bands[7] > bands[0] && bands[7] > bands[15] && bands[7] > 0.5,
             "640 Hz should light band 7, got {bands:?}"
+        );
+    }
+
+    #[test]
+    fn the_bass_does_not_stay_up_when_the_highs_take_over() {
+        // The complaint the whole scaling exists for: with absolute levels a
+        // bass-heavy track pins the left half of the wave for minutes. Here a
+        // loud bass sine is followed by highs only; once the bass goes quiet
+        // its band must fall back while the high band rises.
+        let shared = Arc::new(Mutex::new(VizShared::default()));
+        let mut tap = VizTap::new(shared.clone());
+        let rate = 44_100u32;
+        let mut t = 0.0f32;
+        for _ in 0..22_050 {
+            let x = (2.0 * std::f32::consts::PI * 60.0 * t).sin() * 0.9;
+            tap.push(x, rate);
+            t += 1.0 / rate as f32;
+        }
+        let bass = shared.lock().unwrap().bands;
+        assert!(bass[1] > 0.8, "loud bass should light its band: {bass:?}");
+
+        for _ in 0..17_640 {
+            let x = (2.0 * std::f32::consts::PI * 9467.0 * t).sin() * 0.3;
+            tap.push(x, rate);
+            t += 1.0 / rate as f32;
+        }
+        let bands = shared.lock().unwrap().bands;
+        assert!(
+            bands[15] > bands[1],
+            "the high band must take over once the bass stops: {bands:?}"
         );
     }
 
