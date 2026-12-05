@@ -1,4 +1,4 @@
-//! Audio files that live *inside* zip/rar archives.
+//! Audio files that live *inside* zip/rar/7z archives.
 //!
 //! The scanner lists the audio entries of an archive, and playback reads an
 //! entry through a `Read + Seek` stream that decodes on the fly - nothing is
@@ -18,6 +18,11 @@
 //! * **rar** - the pure-Rust reader can only stream an entry start-to-finish,
 //!   so the entry is decompressed into memory once when playback starts. RAM,
 //!   not disk: no temp files, no extraction artifacts.
+//! * **7z** - same treatment as rar: the entry is decompressed into memory
+//!   when playback starts. Solid 7z archives (the common shape of packed
+//!   album releases) decode everything before the requested file first, so
+//!   the last track of a ten-track solid album pays for the first nine - a
+//!   one-off cost at track change, never repeated during playback.
 
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
@@ -29,7 +34,7 @@ use zip::ZipArchive;
 
 use crate::track::is_audio_file;
 
-pub const ARCHIVE_EXTENSIONS: &[&str] = &["zip", "rar"];
+pub const ARCHIVE_EXTENSIONS: &[&str] = &["zip", "rar", "7z"];
 
 /// Window of decompressed bytes held for a deflated zip entry.
 const CHUNK: usize = 1 << 20; // 1 MiB
@@ -74,7 +79,7 @@ fn keep(name: &str) -> bool {
     !name.ends_with('/') && !is_junk(name) && is_audio_file(Path::new(name))
 }
 
-/// List the audio entries of a zip or rar archive, in archive order.
+/// List the audio entries of a zip, rar or 7z archive, in archive order.
 pub fn list_audio_entries(archive: &Path) -> io::Result<Vec<ArchiveEntry>> {
     list(archive, keep)
 }
@@ -94,6 +99,7 @@ fn list(archive: &Path, filter: fn(&str) -> bool) -> io::Result<Vec<ArchiveEntry
     match ext.as_str() {
         "zip" => list_zip(archive, filter),
         "rar" => list_rar(archive, filter),
+        "7z" => list_7z(archive, filter),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("not an archive: {}", archive.display()),
@@ -139,6 +145,26 @@ fn list_rar(archive: &Path, filter: fn(&str) -> bool) -> io::Result<Vec<ArchiveE
                 e.size
             } else {
                 e.packed_size
+            },
+        })
+        .collect())
+}
+
+fn list_7z(archive: &Path, filter: fn(&str) -> bool) -> io::Result<Vec<ArchiveEntry>> {
+    let archive = sevenz_rust2::Archive::open(archive).map_err(io::Error::other)?;
+    Ok(archive
+        .files
+        .iter()
+        .filter(|e| e.has_stream && !e.is_directory && filter(&e.name))
+        .map(|e| ArchiveEntry {
+            name: e.name.clone(),
+            size: e.size,
+            // Solid blocks report no per-file packed size; the uncompressed
+            // size is the honest fallback, same as rar.
+            packed: if e.compressed_size == 0 {
+                e.size
+            } else {
+                e.compressed_size
             },
         })
         .collect())
@@ -312,7 +338,8 @@ impl MediaSource for EntryReader {
 pub enum EntrySource {
     /// Zip entry, decoded lazily.
     Zip(EntryReader),
-    /// Rar entry, decompressed into memory up front (the reader cannot seek).
+    /// Rar or 7z entry, decompressed into memory up front (neither reader
+    /// can seek into the middle of a compressed stream).
     Mem(Cursor<Vec<u8>>),
 }
 
@@ -361,6 +388,9 @@ pub fn open_entry(archive: &Path, entry: &str) -> io::Result<EntrySource> {
         "rar" => Ok(EntrySource::Mem(Cursor::new(rar_entry_bytes(
             archive, entry,
         )?))),
+        "7z" => Ok(EntrySource::Mem(Cursor::new(sevenz_entry_bytes(
+            archive, entry,
+        )?))),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("not an archive: {}", archive.display()),
@@ -386,6 +416,15 @@ fn rar_entry_bytes(archive: &Path, entry: &str) -> io::Result<Vec<u8>> {
     rar.extract(idx, &mut out)
         .map_err(|e| io::Error::other(e.to_string()))?;
     Ok(out)
+}
+
+/// Decompress one 7z entry fully into memory (7z streams cannot seek).
+/// Encrypted archives fail here and wherever the scanner lists them: no
+/// password prompt in a terminal player, they are simply not music sources.
+fn sevenz_entry_bytes(archive: &Path, entry: &str) -> io::Result<Vec<u8>> {
+    let mut reader = sevenz_rust2::ArchiveReader::open(archive, sevenz_rust2::Password::empty())
+        .map_err(io::Error::other)?;
+    reader.read_file(entry).map_err(io::Error::other)
 }
 
 /// Extension hint for symphonia, from the entry name.
@@ -477,6 +516,101 @@ mod tests {
         r.read_exact(&mut mid).unwrap();
         assert_eq!(mid, vec![7u8; 20]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A 7z with one audio entry, one cover and one junk file, written by the
+    /// same crate that reads it: no external 7z tooling in the test path.
+    fn make_7z(dir: &Path) -> std::path::PathBuf {
+        let path = dir.join("lib.7z");
+        let file = File::create(&path).unwrap();
+        let mut w = sevenz_rust2::ArchiveWriter::new(file).unwrap();
+        let data: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+        w.push_archive_entry(
+            sevenz_rust2::ArchiveEntry::new_file("album/01 - one.wav"),
+            Some(Cursor::new(data.clone())),
+        )
+        .unwrap();
+        w.push_archive_entry(
+            sevenz_rust2::ArchiveEntry::new_file("cover.jpg"),
+            Some(Cursor::new(b"not audio".to_vec())),
+        )
+        .unwrap();
+        w.push_archive_entry(
+            sevenz_rust2::ArchiveEntry::new_file("notes.txt"),
+            Some(Cursor::new(b"ignore me".to_vec())),
+        )
+        .unwrap();
+        w.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn sevenz_lists_only_audio_entries() {
+        let dir = std::env::temp_dir().join(format!("kkmp_7z_list_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = make_7z(&dir);
+        assert!(is_archive(&path));
+        let entries = list_audio_entries(&path).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["album/01 - one.wav"]);
+        assert_eq!(entries[0].size, 300_000);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sevenz_entry_reads_back_byte_exact() {
+        let dir = std::env::temp_dir().join(format!("kkmp_7z_read_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = make_7z(&dir);
+        let mut src = open_entry(&path, "album/01 - one.wav").unwrap();
+        let mut all = Vec::new();
+        src.read_to_end(&mut all).unwrap();
+        assert_eq!(
+            all,
+            (0..300_000).map(|i| (i % 251) as u8).collect::<Vec<u8>>()
+        );
+        // And a seek in the middle of the decompressed stream.
+        let mut src = open_entry(&path, "album/01 - one.wav").unwrap();
+        src.seek(SeekFrom::Start(123_456)).unwrap();
+        let mut tail = Vec::new();
+        src.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail.len(), 300_000 - 123_456);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sevenz_missing_entry_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("kkmp_7z_missing_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = make_7z(&dir);
+        assert!(open_entry(&path, "nope.flac").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Off by default: pointed at a real packed album (solid 7z, FLAC, junk
+    /// files) via `KKMP_7Z_SAMPLE`. Run manually to prove the reader handles
+    /// what the tooling in the wild actually produces.
+    #[test]
+    #[ignore]
+    fn sevenz_real_solid_album() {
+        let path = std::env::var("KKMP_7Z_SAMPLE").expect("set KKMP_7Z_SAMPLE to a .7z file");
+        let path = std::path::Path::new(&path);
+        let entries = list_audio_entries(path).unwrap();
+        assert!(!entries.is_empty(), "a packed album has at least one track");
+        let first = &entries[0];
+        let mut src = open_entry(path, &first.name).unwrap();
+        let mut head = vec![0u8; 4];
+        src.read_exact(&mut head).unwrap();
+        // FLAC / OGG / MP3 / WAV magic - the entry really is the audio.
+        let magic = &head[..head.iter().rposition(|b| *b != 0).map_or(4, |i| i + 1)];
+        assert!(
+            magic.starts_with(b"fLaC")
+                || magic.starts_with(b"OggS")
+                || magic.starts_with(b"ID3")
+                || magic.starts_with(b"RIFF")
+                || magic[0] == 0xFF,
+            "entry should start with audio magic, got {head:?}"
+        );
     }
 
     #[test]
