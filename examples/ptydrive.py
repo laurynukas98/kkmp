@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Drive the built TUI in a real pty and print what it actually rendered.
+
+The unit tests draw into a buffer; this runs the real binary in a real terminal,
+so it also covers terminal setup/teardown, the event loop and key decoding.
+A small VT emulator (just enough for what crossterm emits) rebuilds the grid so
+the checks are about what a user sees, not about bytes on the wire.
+"""
+import fcntl
+import os
+import select
+import pty
+import re
+import signal
+import struct
+import sys
+import termios
+import time
+
+ROWS, COLS = 30, 110
+
+
+class Screen:
+    def __init__(self, rows=ROWS, cols=COLS):
+        self.rows, self.cols = rows, cols
+        self.grid = [[" "] * cols for _ in range(rows)]
+        self.r = self.c = 0
+
+    def put(self, ch):
+        if self.c >= self.cols:
+            self.c = 0
+            self.r = min(self.r + 1, self.rows - 1)
+        self.grid[self.r][self.c] = ch
+        self.c += 1
+
+    def clear_all(self):
+        self.grid = [[" "] * self.cols for _ in range(self.rows)]
+
+    def clear_line(self, mode):
+        if mode == 0:
+            self.grid[self.r][self.c:] = [" "] * (self.cols - self.c)
+        elif mode == 1:
+            self.grid[self.r][: self.c + 1] = [" "] * (self.c + 1)
+        else:
+            self.grid[self.r] = [" "] * self.cols
+
+    def clear_display(self, mode):
+        if mode == 2:
+            self.clear_all()
+            self.r = self.c = 0
+        elif mode == 0:
+            for rr in range(self.r, self.rows):
+                start = self.c if rr == self.r else 0
+                self.grid[rr][start:] = [" "] * (self.cols - start)
+
+    def feed(self, data: str):
+        i, n = 0, len(data)
+        while i < n:
+            ch = data[i]
+            if ch == "\x1b":
+                m = re.match(r"\x1b\[([0-9;?]*)([A-Za-z@`])", data[i:])
+                if not m:
+                    i += 1
+                    continue
+                params, cmd = m.group(1), m.group(2)
+                nums = [int(p) for p in params.split(";") if p.isdigit()]
+                if cmd in "Hf":
+                    self.r = (nums[0] - 1) if len(nums) >= 1 and nums[0] else 0
+                    self.c = (nums[1] - 1) if len(nums) >= 2 and nums[1] else 0
+                elif cmd == "A":
+                    self.r = max(0, self.r - (nums[0] if nums else 1))
+                elif cmd == "B":
+                    self.r = min(self.rows - 1, self.r + (nums[0] if nums else 1))
+                elif cmd == "C":
+                    self.c = min(self.cols - 1, self.c + (nums[0] if nums else 1))
+                elif cmd == "D":
+                    self.c = max(0, self.c - (nums[0] if nums else 1))
+                elif cmd == "J":
+                    self.clear_display(nums[0] if nums else 0)
+                elif cmd == "K":
+                    self.clear_line(nums[0] if nums else 0)
+                i += m.end()
+                continue
+            if ch == "\n":
+                self.r = min(self.rows - 1, self.r + 1)
+                self.c = 0
+            elif ch == "\r":
+                self.c = 0
+            elif ord(ch) >= 32:
+                self.put(ch)
+            i += 1
+
+    def text(self):
+        return "\n".join("".join(row).rstrip() for row in self.grid)
+
+    def lines(self):
+        return [l for l in self.text().splitlines() if l.strip()]
+
+
+FAILS = []
+CHECKS = [0]
+
+
+def expect(label, needle, screen):
+    """Assert on what the user sees on screen, and keep going if it is wrong."""
+    CHECKS[0] += 1
+    ok = needle in screen
+    print(f"  {'PASS' if ok else 'FAIL'}  {label} (wanted {needle!r})")
+    if not ok:
+        FAILS.append(f"{label} (wanted {needle!r})")
+    return ok
+
+
+def wait_for_exit(pid, timeout=8.0):
+    """Bounded reap. An unconditional os.waitpid() hangs forever if the app
+    refuses to quit — which is exactly what `q` does on a dirty playlist."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            done, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return True
+        if done:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def main():
+    binary = os.environ.get("KKMP_BIN", "./target/debug/kkmp")
+    folder = os.path.expanduser(os.environ.get("KKMP_FOLDER", "~/Music/kkmp-test"))
+    config = os.environ.get("KKMP_CFG", "/tmp/kkmp-pty-cfg")
+
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ["TERM"] = "xterm-256color"
+        os.execvp(binary, [binary, folder, "--config", config, "--new", "PTY Test",
+                           "--volume", "15", "--start-paused", "--seed", "5"])
+
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+    # Non-blocking so an idle app (no redraw) does not wedge this driver.
+    fcntl.fcntl(fd, fcntl.F_SETFL, os.O_NONBLOCK)
+    scr = Screen()
+    log = open("/tmp/kkmp-pty-raw.bin", "wb")
+    pending = {"s": ""}
+
+    def drain(t=0.6):
+        # The app only writes on redraw, so read() would block forever while it
+        # sits idle: poll for output instead.
+        end = time.time() + t
+        while time.time() < end:
+            try:
+                d = os.read(fd, 65536)
+            except OSError as e:
+                import errno
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    d = b""
+                else:
+                    return
+            if not d:
+                if not select.select([fd], [], [], 0.05)[0]:
+                    continue
+            log.write(d)
+            log.flush()
+            text = d.decode("utf-8", "replace")
+            # Answer any cursor-position query so the app never waits on it.
+            if "\x1b[6n" in text:
+                os.write(fd, b"\x1b[1;1R")
+                text = text.replace("\x1b[6n", "")
+            pending["s"] += text
+            scr.feed(text)
+
+    def send(keys, t=0.5):
+        for k in keys:
+            os.write(fd, k.encode())
+            time.sleep(0.08)
+        drain(t)
+
+    drain(3.0)
+    print("=== FRAME 1: startup (scanned folder, start-paused) ===")
+    print(scr.text())
+    expect("tabs are drawn", "Now Playing", scr.text())
+    expect("the scanned folder is listed", "  #", scr.text())
+
+    send(["n"])
+    send(["\r"])
+    drain(1.5)
+    print("\n=== FRAME 2: next + Enter (should be playing) ===")
+    print(scr.text())
+    expect("the playing row is marked", "\u25b6", scr.text())
+
+    send(["p"])
+    send([":vol 30"])
+    print("\n=== FRAME 3: paused, mid-typing ':vol 30' ===")
+    print("\n".join(scr.lines()[-3:]))
+    expect("the command line echoes what was typed", "command: vol 30", scr.text())
+
+    send(["\r"])
+    send(["S"])  # shuffle is uppercase S; lowercase s is deliberately unbound
+    print("\n=== FRAME 4: after submit + shuffle (S) ===")
+    ls = scr.lines()
+    print(ls[0] if ls else "(blank)")
+    print(ls[-1] if len(ls) > 1 else "")
+    expect(":vol 30 took effect", "vol 30%", scr.text())
+    expect("S turns shuffle on", "shuffle on", scr.text())
+
+    send([":help"])
+    send(["\r"])
+    drain(0.9)
+    print("\n=== FRAME 5: :help ===")
+    print("\n".join(scr.lines()[-16:]))
+    expect(":help lists the real commands", ":add FOLDER", scr.text())
+
+    send(["\x1b"])
+    send([":badcmd"])
+    send(["\r"])
+    drain(0.9)
+    print("\n=== FRAME 6: unknown command is reported ===")
+    print("\n".join(scr.lines()[-4:]))
+    expect("unknown command is named back at the user", "unknown command :badcmd", scr.text())
+
+    # `q` must refuse while the playlist is unsaved (the --new playlist always
+    # starts dirty) and tell the user what to do instead.
+    send(["q"])
+    drain(0.9)
+    print("\n=== FRAME 7: q refuses to quit over unsaved changes ===")
+    print("\n".join(scr.lines()[-4:]))
+    expect("q refuses with guidance", "unsaved playlist changes", scr.text())
+
+    # ...and the app must really exit once forced. Bounded, never a bare waitpid.
+    send([":quit --force"])
+    send(["\r"])
+    drain(1.0)
+    exited = wait_for_exit(pid, timeout=8.0)
+    log.close()
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    if not exited:
+        FAILS.append("app still alive 8s after :quit --force")
+        try:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+    print("\n=== summary ===")
+    if FAILS:
+        print("FAILED:")
+        for f in FAILS:
+            print(f"  - {f}")
+        return 1
+    print(f"all {CHECKS[0]} screen checks passed, app exited cleanly")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

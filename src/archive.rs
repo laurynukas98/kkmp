@@ -1,0 +1,490 @@
+//! Audio files that live *inside* zip/rar archives.
+//!
+//! The scanner lists the audio entries of an archive, and playback reads an
+//! entry through a `Read + Seek` stream that decodes on the fly - nothing is
+//! ever extracted to disk, and a compressed entry is never buffered whole.
+//!
+//! Two strategies, picked per archive kind:
+//!
+//! * **zip, stored (uncompressed) entry** - the entry's bytes sit verbatim in
+//!   the archive at a known offset, so reads and seeks go straight to the file
+//!   (O(1) seek, no decompression at all). The data offset is parsed from the
+//!   entry's local file header.
+//! * **zip, deflated entry** - decompression is sequential, so reads are served
+//!   from a window of decompressed bytes. Advancing past the window re-opens
+//!   the entry and skips forward to the new position: correct, but the skip
+//!   costs O(position) inflate. For music-sized entries that is a brief stall
+//!   once every chunk (~1 MiB of audio data), never a wall of work up front.
+//! * **rar** - the pure-Rust reader can only stream an entry start-to-finish,
+//!   so the entry is decompressed into memory once when playback starts. RAM,
+//!   not disk: no temp files, no extraction artifacts.
+
+use std::fs::File;
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use rar_reader::{Archive as RarArchive, EntryKind, Limits as RarLimits};
+use symphonia::core::io::MediaSource;
+use zip::ZipArchive;
+
+use crate::track::is_audio_file;
+
+pub const ARCHIVE_EXTENSIONS: &[&str] = &["zip", "rar"];
+
+/// Window of decompressed bytes held for a deflated zip entry.
+const CHUNK: usize = 1 << 20; // 1 MiB
+
+pub fn is_archive(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            let e = e.to_ascii_lowercase();
+            ARCHIVE_EXTENSIONS.contains(&e.as_str())
+        })
+        .unwrap_or(false)
+}
+
+fn extension_of(name: &str) -> Option<String> {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
+/// One audio file inside an archive, as the scanner reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveEntry {
+    /// Full path of the entry inside the archive, `/`-separated.
+    pub name: String,
+    /// Uncompressed size in bytes.
+    pub size: u64,
+    /// Compressed (packed) size in bytes: what the archive actually stores
+    /// for this entry. What a bitrate display should be computed from.
+    pub packed: u64,
+}
+
+/// Directories macOS/Windows tools tuck metadata into; never music.
+fn is_junk(name: &str) -> bool {
+    name.starts_with("__MACOSX/")
+        || name.starts_with('.')
+        || name.split('/').any(|p| p.starts_with('.'))
+}
+
+fn keep(name: &str) -> bool {
+    !name.ends_with('/') && !is_junk(name) && is_audio_file(Path::new(name))
+}
+
+/// List the audio entries of a zip or rar archive, in archive order.
+pub fn list_audio_entries(archive: &Path) -> io::Result<Vec<ArchiveEntry>> {
+    list(archive, keep)
+}
+
+/// Every regular file entry, unfiltered - used by the cover-art lookup, which
+/// wants `cover.jpg` and friends as much as the music.
+pub fn list_all(archive: &Path) -> io::Result<Vec<ArchiveEntry>> {
+    list(archive, |name| !name.ends_with('/') && !is_junk(name))
+}
+
+fn list(archive: &Path, filter: fn(&str) -> bool) -> io::Result<Vec<ArchiveEntry>> {
+    let ext = archive
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "zip" => list_zip(archive, filter),
+        "rar" => list_rar(archive, filter),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not an archive: {}", archive.display()),
+        )),
+    }
+}
+
+fn list_zip(archive: &Path, filter: fn(&str) -> bool) -> io::Result<Vec<ArchiveEntry>> {
+    let file = File::open(archive)?;
+    let mut zip = ZipArchive::new(file)?;
+    let mut out = Vec::new();
+    for i in 0..zip.len() {
+        let f = match zip.by_index(i) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        let name = match f.name() {
+            Ok(n) => n.into_owned(),
+            Err(_) => continue,
+        };
+        if filter(&name) {
+            out.push(ArchiveEntry {
+                name,
+                size: f.size(),
+                packed: f.compressed_size(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn list_rar(archive: &Path, filter: fn(&str) -> bool) -> io::Result<Vec<ArchiveEntry>> {
+    let rar = RarArchive::open_path(archive, RarLimits::default())
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(rar
+        .entries()
+        .iter()
+        .filter(|e| matches!(e.kind, EntryKind::File) && filter(&e.name))
+        .map(|e| ArchiveEntry {
+            name: e.name.clone(),
+            size: e.size,
+            packed: if e.packed_size == 0 {
+                e.size
+            } else {
+                e.packed_size
+            },
+        })
+        .collect())
+}
+
+/// Find a zip entry by name and describe where its data lives.
+struct ZipEntryInfo {
+    index: usize,
+    size: u64,
+    /// Absolute file offset of the entry data, for stored entries only.
+    stored_at: Option<u64>,
+}
+
+fn zip_entry_info(archive: &File, name: &str) -> io::Result<ZipEntryInfo> {
+    let mut zip = ZipArchive::new(archive.try_clone()?)?;
+    for i in 0..zip.len() {
+        let f = zip.by_index(i)?;
+        if f.name()?.as_ref() == name {
+            let header_start = f.header_start();
+            let stored_at = if f.compression() == zip::CompressionMethod::Stored {
+                Some(stored_data_offset(archive, header_start)?)
+            } else {
+                None
+            };
+            return Ok(ZipEntryInfo {
+                index: i,
+                size: f.size(),
+                stored_at,
+            });
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("no entry {name:?} in archive"),
+    ))
+}
+
+/// Parse the 30-byte local file header at `header_start` to find where the
+/// entry's (stored) data begins: header + name + extra field.
+fn stored_data_offset(file: &File, header_start: u64) -> io::Result<u64> {
+    let mut f = file.try_clone()?;
+    f.seek(SeekFrom::Start(header_start))?;
+    let mut head = [0u8; 30];
+    f.read_exact(&mut head)?;
+    if &head[0..4] != b"PK\x03\x04" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "local file header signature missing",
+        ));
+    }
+    let name_len = u16::from_le_bytes([head[26], head[27]]) as u64;
+    let extra_len = u16::from_le_bytes([head[28], head[29]]) as u64;
+    Ok(header_start + 30 + name_len + extra_len)
+}
+
+/// A `Read + Seek` stream over one zip entry, decoded on the fly.
+pub struct EntryReader {
+    file: File,
+    index: usize,
+    size: u64,
+    /// Set for stored entries: reads/seeks bypass the decompression path.
+    stored_at: Option<u64>,
+    pos: u64,
+    /// Decompressed window for deflated entries; `cache_start` is the entry
+    /// offset of `cache[0]`.
+    cache: Vec<u8>,
+    cache_start: u64,
+}
+
+impl EntryReader {
+    pub fn open(file: File, name: &str) -> io::Result<EntryReader> {
+        let info = zip_entry_info(&file, name)?;
+        Ok(EntryReader {
+            file,
+            index: info.index,
+            size: info.size,
+            stored_at: info.stored_at,
+            pos: 0,
+            cache: Vec::new(),
+            cache_start: 0,
+        })
+    }
+
+    /// Decompress from the entry start up to `target`, then fill the window.
+    fn refill(&mut self, target: u64) -> io::Result<()> {
+        let mut f = self.file.try_clone()?;
+        let mut zip = ZipArchive::new(&mut f)?;
+        let mut entry = zip.by_index(self.index)?;
+        // Inflate-and-discard up to the requested position.
+        io::copy(&mut (&mut entry).take(target), &mut io::sink())?;
+        let mut cache = vec![0u8; CHUNK];
+        let mut filled = 0;
+        while filled < cache.len() {
+            match entry.read(&mut cache[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        cache.truncate(filled);
+        self.cache = cache;
+        self.cache_start = target;
+        Ok(())
+    }
+}
+
+impl Read for EntryReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.pos >= self.size {
+            return Ok(0);
+        }
+        if let Some(at) = self.stored_at {
+            // Stored: the bytes are verbatim in the archive. Clamp at the entry
+            // size - past it lies the *next* entry's data, not this one's EOF.
+            let mut f = self.file.try_clone()?;
+            f.seek(SeekFrom::Start(at + self.pos))?;
+            let want = buf.len().min((self.size - self.pos) as usize);
+            let n = f.read(&mut buf[..want])?;
+            self.pos += n as u64;
+            return Ok(n);
+        }
+        if self.pos < self.cache_start || self.pos >= self.cache_start + self.cache.len() as u64 {
+            self.refill(self.pos)?;
+            if self.cache.is_empty() {
+                return Ok(0); // window refill hit EOF
+            }
+        }
+        let start = (self.pos - self.cache_start) as usize;
+        let n = buf
+            .len()
+            .min(self.cache.len() - start)
+            .min((self.size - self.pos) as usize);
+        buf[..n].copy_from_slice(&self.cache[start..start + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for EntryReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let base = match pos {
+            SeekFrom::Start(p) => p as i64,
+            SeekFrom::End(p) => self.size as i64 + p,
+            SeekFrom::Current(p) => self.pos as i64 + p,
+        };
+        if base < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "negative seek position",
+            ));
+        }
+        self.pos = base as u64;
+        Ok(self.pos)
+    }
+}
+
+impl MediaSource for EntryReader {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.size)
+    }
+}
+
+/// What playback and probing actually consume: any seekable byte source.
+pub enum EntrySource {
+    /// Zip entry, decoded lazily.
+    Zip(EntryReader),
+    /// Rar entry, decompressed into memory up front (the reader cannot seek).
+    Mem(Cursor<Vec<u8>>),
+}
+
+impl Read for EntrySource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            EntrySource::Zip(r) => r.read(buf),
+            EntrySource::Mem(c) => c.read(buf),
+        }
+    }
+}
+
+impl Seek for EntrySource {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            EntrySource::Zip(r) => r.seek(pos),
+            EntrySource::Mem(c) => c.seek(pos),
+        }
+    }
+}
+
+impl MediaSource for EntrySource {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+    fn byte_len(&self) -> Option<u64> {
+        match self {
+            EntrySource::Zip(r) => r.byte_len(),
+            EntrySource::Mem(c) => Some(c.get_ref().len() as u64),
+        }
+    }
+}
+
+/// Open `entry` inside `archive` as a playable byte stream.
+pub fn open_entry(archive: &Path, entry: &str) -> io::Result<EntrySource> {
+    let ext = archive
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "zip" => Ok(EntrySource::Zip(EntryReader::open(
+            File::open(archive)?,
+            entry,
+        )?)),
+        "rar" => Ok(EntrySource::Mem(Cursor::new(rar_entry_bytes(
+            archive, entry,
+        )?))),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not an archive: {}", archive.display()),
+        )),
+    }
+}
+
+/// Decompress one rar entry fully into memory (RAR streams cannot seek).
+fn rar_entry_bytes(archive: &Path, entry: &str) -> io::Result<Vec<u8>> {
+    let mut rar = RarArchive::open_path(archive, RarLimits::default())
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let idx = rar
+        .entries()
+        .iter()
+        .position(|e| matches!(e.kind, EntryKind::File) && e.name == entry)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no entry {entry:?} in archive"),
+            )
+        })?;
+    let mut out = Vec::new();
+    rar.extract(idx, &mut out)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(out)
+}
+
+/// Extension hint for symphonia, from the entry name.
+pub fn entry_hint_ext(entry: &str) -> Option<String> {
+    extension_of(entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// A zip with one stored and one deflated entry, both carrying known bytes.
+    fn make_zip(dir: &Path) -> std::path::PathBuf {
+        let path = dir.join("lib.zip");
+        let file = File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts_stored: zip::write::FileOptions<'_, '_, ()> =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let opts_deflated: zip::write::FileOptions<'_, '_, ()> =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let stored_data: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+        zip.start_file("album/01 - one.wav", opts_stored).unwrap();
+        zip.write_all(&stored_data).unwrap();
+        // Bigger than one refill window, so reads cross a boundary. Runs of
+        // one byte deflate to almost nothing, so this stays fast.
+        let deflated_data: Vec<u8> = vec![7u8; CHUNK + 1234];
+        zip.start_file("album/02 - two.mp3", opts_deflated).unwrap();
+        zip.write_all(&deflated_data).unwrap();
+        zip.start_file("cover.jpg", opts_stored).unwrap();
+        zip.write_all(b"not audio").unwrap();
+        zip.start_file("notes.txt", opts_stored).unwrap();
+        zip.write_all(b"ignore me").unwrap();
+        zip.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn lists_only_audio_entries() {
+        let dir = std::env::temp_dir().join(format!("kkmp_zip_list_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = make_zip(&dir);
+        let entries = list_audio_entries(&path).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["album/01 - one.wav", "album/02 - two.mp3"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stored_entry_reads_and_seeks_exactly() {
+        let dir = std::env::temp_dir().join(format!("kkmp_zip_stored_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = make_zip(&dir);
+        let mut r = EntryReader::open(File::open(&path).unwrap(), "album/01 - one.wav").unwrap();
+        assert_eq!(r.byte_len(), Some(300_000));
+        // Seek to an odd spot near the end and read across it.
+        r.seek(SeekFrom::Start(299_990)).unwrap();
+        let mut tail = Vec::new();
+        r.read_to_end(&mut tail).unwrap();
+        assert_eq!(
+            tail,
+            &(0..300_000).map(|i| (i % 251) as u8).collect::<Vec<u8>>()[299_990..]
+        );
+        // And the whole file, start to finish.
+        let mut r = EntryReader::open(File::open(&path).unwrap(), "album/01 - one.wav").unwrap();
+        let mut all = Vec::new();
+        r.read_to_end(&mut all).unwrap();
+        assert_eq!(all.len(), 300_000);
+        assert_eq!(all[12_345], (12_345 % 251) as u8);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deflated_entry_reads_across_window_boundaries() {
+        let dir = std::env::temp_dir().join(format!("kkmp_zip_deflate_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = make_zip(&dir);
+        let mut r = EntryReader::open(File::open(&path).unwrap(), "album/02 - two.mp3").unwrap();
+        assert_eq!(r.byte_len(), Some((CHUNK + 1234) as u64));
+        let mut all = Vec::new();
+        r.read_to_end(&mut all).unwrap();
+        assert_eq!(all, vec![7u8; CHUNK + 1234]);
+        // Seek backwards across a refill boundary and re-read.
+        let mut r = EntryReader::open(File::open(&path).unwrap(), "album/02 - two.mp3").unwrap();
+        let mut tmp = vec![0u8; 10];
+        r.read_exact(&mut tmp).unwrap();
+        r.seek(SeekFrom::Start(CHUNK as u64 - 5)).unwrap();
+        let mut mid = vec![0u8; 20];
+        r.read_exact(&mut mid).unwrap();
+        assert_eq!(mid, vec![7u8; 20]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_entry_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("kkmp_zip_missing_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = make_zip(&dir);
+        assert!(EntryReader::open(File::open(&path).unwrap(), "nope.flac").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -1,0 +1,18 @@
+# editor / assistant scratch (local notes only, never published)
+.aider*
+.claude/
+.continue/
+CLAUDE.md
+
+# one-off decoder debug tools, local use only
+examples/bytelenchk.rs
+examples/decodechk.rs
+examples/m4achk.rs
+
+# rust build artifacts (cargo)
+target/
+
+# machine-local build workarounds (absolute paths that only exist on one box):
+# .cargo/config.toml would add a -L search dir for libasound on hosts lacking
+# alsa-lib-devel. Delete it once alsa-lib-devel is installed.
+.cargo/config.toml

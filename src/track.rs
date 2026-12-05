@@ -1,0 +1,109 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Supported audio extensions. Anything else found while scanning is ignored.
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "flac", "ogg", "oga", "opus", "m4a", "mp4", "aac", "wav", "wma", "aiff", "aif", "ape",
+    "mka", "webm",
+];
+
+pub fn is_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            let e = e.to_ascii_lowercase();
+            AUDIO_EXTENSIONS.contains(&e.as_str())
+        })
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct Track {
+    pub path: PathBuf,
+    /// Path of the file *inside* a zip/rar archive when `path` is the archive
+    /// itself; `None` for ordinary files on disk. Old playlists without the
+    /// field simply deserialize as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    /// Stored as whole milliseconds so the JSON stays human-readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Decoder sample rate in Hz, read during scan or probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<u32>,
+    /// Bytes of the played data on disk: the file's size, or for an archive
+    /// entry its compressed (packed) size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<u64>,
+}
+
+impl Track {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn duration(&self) -> Option<Duration> {
+        self.duration_ms.map(Duration::from_millis)
+    }
+
+    pub fn set_duration(&mut self, d: Option<Duration>) {
+        self.duration_ms = d.map(|d| d.as_millis() as u64);
+    }
+
+    /// Best-effort title: tag title when present, otherwise the file stem -
+    /// of the entry inside an archive when there is one.
+    pub fn display_title(&self) -> String {
+        self.title
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let stem_path = match &self.entry {
+                    Some(e) => Path::new(e),
+                    None => self.path.as_path(),
+                };
+                stem_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(String::from)
+            })
+            .unwrap_or_else(|| String::from("<unknown>"))
+    }
+
+    /// Where the track lives, for display: `archive › entry` for archive
+    /// tracks, the plain path otherwise.
+    pub fn display_location(&self) -> String {
+        match &self.entry {
+            Some(e) => format!("{} › {}", self.path.display(), e),
+            None => self.path.to_string_lossy().into_owned(),
+        }
+    }
+
+    pub fn display_artist(&self) -> String {
+        self.artist
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| String::from("Unknown artist"))
+    }
+
+    pub fn duration_or_zero(&self) -> Duration {
+        self.duration().unwrap_or(Duration::ZERO)
+    }
+
+    /// De-duplication key: two tracks collide only when they are the same
+    /// file *and* the same entry inside it.
+    pub fn key(&self) -> String {
+        match &self.entry {
+            Some(e) => format!("{}::{}", self.path.to_string_lossy(), e).to_lowercase(),
+            None => self.path.to_string_lossy().to_lowercase(),
+        }
+    }
+}

@@ -1,0 +1,165 @@
+# kkmp — a terminal music player
+
+![kkmp demo](assets/demo.gif)
+
+Scan a folder, save it as a named playlist, then play / pause / seek / shuffle /
+repeat it — all inside your terminal. One Rust binary, no server, no browser.
+
+> **Disclaimer:** the developer didn't read the code — this whole thing was an
+> experiment in what a local AI coding assistant can build.
+
+**Features:** three tabs (Playlists / Tracks / Now Playing) · playlists saved
+as plain JSON · recursive folder scan with tags and durations · filtering ·
+playlist editing (reorder, remove, rename, add-to) · shuffle with a seed ·
+repeat off/all/one · volume & mute · clickable seek bar · cover-art backdrop ·
+mouse support · zip/rar archives play without extracting.
+
+**Formats:** whatever symphonia decodes — mp3, m4a/aac, flac, ogg, wav, and more.
+Broken files are reported and skipped, never fatal.
+
+---
+
+## Install
+
+You need Rust (≥ 1.89) and the ALSA development headers:
+
+```bash
+# Debian / Ubuntu
+sudo apt install libasound2-dev pkg-config build-essential
+
+# Fedora
+sudo dnf install alsa-lib-devel gcc
+```
+
+No Rust yet? `curl https://sh.rustup.rs -sSf | sh`
+
+Then build and (optionally) install:
+
+```bash
+cargo build --release
+cp target/release/kkmp ~/.local/bin/kkmp    # or: cargo install --path .
+```
+
+## Quick start
+
+```bash
+kkmp ~/Music                          # scan a folder and start playing
+kkmp ~/Music --new "Everything"       # ...and save it as a playlist
+kkmp --load "Road Trip"               # reopen a saved playlist
+kkmp ~/Music --shuffle --repeat all   # shuffled, looping
+```
+
+Nothing to test with? Generate a demo library (needs ffmpeg):
+
+```bash
+./scripts/make-demo-library.sh
+kkmp ~/Music/Demo --new demo
+```
+
+### Command line
+
+```
+kkmp [OPTIONS] [FOLDER]
+
+  --load <name>         load a saved playlist on startup
+  --new <name>          save the startup scan under this name
+  --start-paused        don't start playing immediately
+  --shuffle             shuffle the queue
+  --repeat <m>          off (default) | all | one
+  --volume <0-100>      starting volume (default 100)
+  --config <dir>        playlist directory (default ~/.config/kkmp/playlists)
+  --no-probe            skip tag/duration reading (fastest scan)
+  --max-depth <n>       folder scan depth (default 6)
+  --seek-step <secs>    seek step for left/right (default 10)
+  --seed <n>            shuffle seed — same seed, same order
+  -h, --help            show help    -V, --version
+```
+
+## Keys
+
+Press `?` in the app at any time for the full overlay.
+
+| Key | Action |
+| --- | --- |
+| `space` / `c` | play / pause |
+| `n` / `.` · `p` / `,` | next / previous (restarts the track if >3s in) |
+| `left` / `right`, `b` / `f` | seek ∓ one step |
+| `t` | focus the seek bar (`a`/`d` nudge, `Home`/`End` jump, `Esc` back) |
+| `S` · `r` | shuffle on/off · cycle repeat off → all → one |
+| `+` / `-` · `m` | volume · mute |
+| `v` | show / hide cover art |
+| `j`/`k`, arrows · `g`/`G` | move selection · top / bottom |
+| `1` `2` `3`, `tab` | switch tab |
+| `/text` | filter (`esc` clears) |
+| `u` / `d` · `x` | move / remove the selected track |
+| `enter` | open a playlist · play a track |
+| `q` | quit (asks first if you have unsaved edits) |
+| `ctrl-c` | quit immediately |
+
+The mouse works too: click to select, double-click to play or open,
+click/drag the progress bar to seek, click tabs and the header's shuffle /
+repeat, wheel scrolls.
+
+## Commands
+
+Press `:` to open the command line (`:help` lists everything). The common ones:
+
+```
+:add FOLDER          scan a folder and add its audio files
+:save / :save-as N   write the playlist (optionally under a new name)
+:new N / :open N     create / load a playlist
+:play :pause :next :prev :restart
+:seek 90 | :seek -30 | :seek 1:30
+:vol 40 · :mute · :shuffle on|off · :repeat off|all|one
+:remove [n] · :up · :down · :sort · :clear
+:add-to NAME         add the selected track to another playlist
+:paths on|off        show file names instead of tags
+:quit [--force]
+```
+
+## How the tabs work
+
+- **Playlists** — your saved playlists. `enter` opens one.
+- **Tracks** — the playlist you're working on: filter, reorder, remove, add.
+  `enter` plays a track and adopts that playlist for playback.
+- **Now Playing** — always the playlist that is actually playing, no matter
+  what the Tracks tab is showing.
+
+Playlists live in `~/.config/kkmp/playlists/*.json` — plain, editable JSON.
+Use `--config <dir>` for separate libraries.
+
+## No sound?
+
+kkmp never crashes without an audio device — it says so on screen and simulates
+the transport so you can still use the interface. If you expected sound:
+
+1. `aplay -l` — does the system see a card?
+2. Try another player (`aplay /usr/share/sounds/freedesktop/stereo/complete.oga`).
+3. `m` mutes — press it again to unmute.
+4. `KKMP_NO_AUDIO=1` forces silent mode on purpose; unset it for real playback.
+
+## Development
+
+```bash
+./scripts/check.sh              # fmt + clippy + tests (headless)
+./scripts/check.sh --real-audio # ...on a real sound card
+./scripts/check.sh --with-pty   # ...plus the real TUI driven in a real pty
+```
+
+CI runs exactly these scripts, so a green local run means a green CI run.
+
+## Extras
+
+**Archives** — point kkmp at a folder with `.zip` or `.rar` files and their
+audio entries show up as ordinary tracks, read in place with nothing extracted
+to disk. (RAR entries are decompressed into memory one at a time — the format
+has no random access.)
+
+**Cover art** — embedded art (ID3, FLAC pictures, vorbis comments) or a
+`cover.jpg` next to the track is painted as a dimmed backdrop behind the track
+list, using colored block characters so it works in any terminal. `v` toggles
+it.
+
+## License
+
+MIT

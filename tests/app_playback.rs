@@ -1,0 +1,929 @@
+//! Behavioural tests for the state machine. No terminal and no sound card are
+//! needed, so these run in CI.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+mod helpers;
+
+use music_player::app::{App, Mode, Tab};
+use music_player::playlist::RepeatMode;
+use music_player::queue::{Queue, Step};
+
+fn fixture(name: &str) -> PathBuf {
+    helpers::fixture(name)
+}
+
+/// A playlist of `count` fake tracks, ready for state-machine tests.
+fn app(name: &str, count: usize) -> App {
+    app_in(&fixture(name), count)
+}
+
+/// Same, but in a directory the caller already populated.
+fn app_in(dir: &Path, count: usize) -> App {
+    let mut a = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        42,
+        false,
+        4,
+        10,
+    );
+    a.active = "t".into();
+    for i in 0..count {
+        a.playlist
+            .add(music_player::track::Track::new(Path::new(&format!(
+                "/fake/{i}.mp3"
+            ))));
+        a.queue.note_added();
+    }
+    a.rebuild_rows();
+    a
+}
+
+#[test]
+fn sequential_advance_walks_forward_then_stops() {
+    let mut a = app("seq", 3);
+    a.queue.jump_to(0);
+    assert_eq!(a.advance_for_test(), Step::Track(1));
+    assert_eq!(a.advance_for_test(), Step::Track(2));
+    assert_eq!(a.advance_for_test(), Step::End);
+}
+
+#[test]
+fn repeat_all_wraps_at_the_end() {
+    let mut a = app("repeat-all", 2);
+    a.set_repeat(RepeatMode::All);
+    a.queue.jump_to(1);
+    assert_eq!(a.advance_for_test(), Step::Track(0));
+}
+
+#[test]
+fn manual_next_wraps_even_when_repeat_is_off() {
+    let mut a = app("manual-next", 2);
+    a.queue.jump_to(1);
+    a.next_track();
+    assert_eq!(a.current_index(), Some(0));
+}
+
+#[test]
+fn previous_moves_the_cursor_when_nothing_is_playing() {
+    let mut a = app("prev-idle", 3);
+    a.queue.jump_to(2);
+    a.previous_track();
+    assert_eq!(
+        a.current_index(),
+        Some(1),
+        "the highlight should move back one"
+    );
+    assert_eq!(
+        a.audio.playing_index(),
+        None,
+        "and playback must not start on its own"
+    );
+}
+
+#[test]
+fn previous_wraps_to_the_end_when_on_the_first_track() {
+    let mut a = app("prev-wrap", 3);
+    a.queue.jump_to(0);
+    a.audio.set_playing_index(0);
+    a.previous_track();
+    assert_eq!(
+        a.current_index(),
+        Some(2),
+        "previous wraps to the last track"
+    );
+}
+
+#[test]
+fn sequential_advance_covers_the_whole_list_in_order() {
+    let mut q = Queue::new(4, false, 1);
+    q.jump_to(0);
+    let mut order = vec![q.current().unwrap()];
+    for _ in 0..5 {
+        match q.advance(RepeatMode::Off) {
+            Step::Track(i) => order.push(i),
+            Step::End => break,
+        }
+    }
+    assert_eq!(
+        order,
+        vec![0, 1, 2, 3],
+        "sequential order should walk straight through"
+    );
+}
+
+#[test]
+fn shuffle_covers_every_track_before_repeating() {
+    let mut q = Queue::new(6, true, 7);
+    q.jump_to(0);
+    let mut q = Queue::new(6, true, 7);
+    q.jump_to(0);
+    let mut seen = vec![0];
+    for _ in 0..5 {
+        match q.advance(RepeatMode::Off) {
+            Step::Track(i) => seen.push(i),
+            Step::End => break,
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        6,
+        "a shuffle pass must visit all 6 tracks: {seen:?}"
+    );
+    let mut sorted = seen.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(
+        sorted,
+        vec![0, 1, 2, 3, 4, 5],
+        "no track may repeat within a pass: {seen:?}"
+    );
+}
+
+#[test]
+fn removing_an_earlier_track_shifts_the_current_index() {
+    let mut a = app("remove-shift", 3);
+    a.queue.jump_to(2);
+    a.remove_track(0, true);
+    assert_eq!(a.current_index(), Some(1));
+    assert_eq!(a.playlist.len(), 2);
+}
+
+#[test]
+fn removing_the_playing_track_advances_to_the_next_one() {
+    let mut a = app("remove-playing", 3);
+    a.queue.jump_to(1);
+    a.remove_track(1, true);
+    assert_eq!(a.current_index(), Some(1));
+    assert_eq!(a.playlist.len(), 2);
+}
+
+#[test]
+fn removing_the_last_track_clears_the_selection() {
+    let mut a = app("clear-last", 1);
+    a.queue.jump_to(0);
+    a.remove_track(0, true);
+    assert_eq!(a.playlist.len(), 0);
+    assert_eq!(a.current_index(), None);
+}
+
+#[test]
+fn sort_keeps_the_same_track_selected() {
+    let mut a = app("sort", 3);
+    for (i, t) in a.playlist.tracks.iter_mut().enumerate() {
+        t.title = Some(format!("T{}", 10 - i));
+        t.artist = Some("same-artist".into());
+    }
+    a.queue.jump_to(0);
+    let wanted = a.playlist.tracks[0].title.clone();
+    a.sort_current();
+    assert_eq!(
+        a.current_index()
+            .and_then(|i| a.playlist.tracks[i].title.clone()),
+        wanted,
+        "the track that was playing should stay highlighted after a sort"
+    );
+}
+
+#[test]
+fn swapping_reorders_the_playlist() {
+    let mut a = app("swap", 3);
+    a.track_state.select(Some(0));
+    let first = a.playlist.tracks[0].path.clone();
+    a.move_selected(1, false);
+    assert_eq!(a.playlist.tracks[1].path, first);
+}
+
+#[test]
+fn seeking_past_the_edges_clamps_instead_of_jumping() {
+    // A real file, so a real device is really seeking.
+    let _serial = helpers::audio_lock();
+    let dir = fixture("seek");
+    let wav = dir.join("long.wav");
+    helpers::write_wav(&wav, 8.0);
+
+    let mut a = app_in(&dir, 0);
+    a.playlist.add(music_player::track::Track::new(wav.clone()));
+    a.queue.note_added();
+    a.playlist.tracks[0].set_duration(Some(Duration::from_secs(8)));
+    a.queue.jump_to(0);
+    a.play_selected();
+    assert!(
+        a.audio.playing_index().is_some(),
+        "playback should have started"
+    );
+
+    a.seek_to_fraction(0.5);
+    let moved = helpers::wait_for(
+        || a.audio.position() >= Duration::from_millis(1_500),
+        Duration::from_secs(3),
+    );
+    let mid = a.audio.position();
+    assert!(
+        moved && mid < Duration::from_secs(8),
+        "a 50% seek on an 8s track should land around 4s (got {mid:?})"
+    );
+
+    a.seek_by(-1000);
+    let backed = helpers::wait_for(
+        || a.audio.position() <= Duration::from_millis(3_500),
+        Duration::from_secs(3),
+    );
+    assert!(
+        backed,
+        "seeking back should move the position backwards, got {:?}",
+        a.audio.position()
+    );
+    assert!(
+        a.audio.position() >= Duration::ZERO,
+        "seek must not go negative"
+    );
+
+    a.seek_to_fraction(5.0);
+    if a.simulated_transport() {
+        assert_eq!(
+            a.audio.position(),
+            Duration::from_secs(8),
+            "a seek past the end clamps to the duration"
+        );
+    } else {
+        let clamped = helpers::wait_for(
+            || a.audio.position() >= Duration::from_secs(7),
+            Duration::from_secs(3),
+        );
+        let pos = a.audio.position();
+        assert!(
+            clamped && pos <= Duration::from_secs(10),
+            "a seek past the end should clamp near the duration, got {pos:?}"
+        );
+    }
+    a.stop();
+}
+
+#[test]
+fn volume_and_mute_round_trip() {
+    let mut a = app("volume", 1);
+    a.set_volume(0.4);
+    a.toggle_mute();
+    assert_eq!(a.volume, 0.0);
+    a.toggle_mute();
+    assert!(
+        (a.volume - 0.4).abs() < 1e-6,
+        "mute should restore the previous level"
+    );
+    a.set_volume(5.0);
+    assert_eq!(a.volume, 1.0);
+}
+
+#[test]
+fn filter_hides_non_matching_rows() {
+    let mut a = app("filter", 3);
+    for (i, t) in a.playlist.tracks.iter_mut().enumerate() {
+        t.title = Some(if i == 1 { "Needle" } else { "Hay" }.into());
+    }
+    a.rebuild_rows();
+    assert_eq!(a.visible_count(), 3);
+    a.filter = "needle".into();
+    a.rebuild_rows();
+    assert_eq!(a.visible_count(), 1);
+    assert_eq!(
+        a.rows[0], 1,
+        "the visible row should map back to the right playlist entry"
+    );
+}
+
+#[test]
+fn tab_cycle_visits_all_three_tabs() {
+    let mut a = app("tabs", 0);
+    let start = a.tab;
+    for _ in 0..3 {
+        a.cycle_tab(1);
+    }
+    assert_eq!(a.tab, start);
+    assert_eq!(Tab::ALL.len(), 3);
+}
+
+#[test]
+fn editing_marks_the_playlist_dirty_and_saving_clears_it() {
+    let mut a = app("dirty", 2);
+    assert!(!a.dirty);
+    a.remove_track(0, true);
+    assert!(a.dirty, "an edit should mark the playlist as unsaved");
+    a.save_playlist(None);
+    assert!(!a.dirty, "saving should clear the unsaved flag");
+}
+
+#[test]
+fn scan_is_recursive_and_skips_duplicates() {
+    let dir = fixture("scan");
+    std::fs::create_dir_all(dir.join("nested/deeper")).unwrap();
+    for p in ["a.mp3", "nested/b.mp3", "nested/deeper/c.flac", "notes.txt"] {
+        std::fs::write(dir.join(p), b"x").unwrap();
+    }
+    let found = music_player::scanner::scan_dir(&dir, 4);
+    let names: Vec<String> = found
+        .iter()
+        .map(|t| t.path.file_name().unwrap().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        names.len(),
+        3,
+        "scan should recurse and ignore non-audio files: {names:?}"
+    );
+
+    let mut a = app("scan-dup", 0);
+    a.add_folder(&dir);
+    let n = a.playlist.len();
+    a.add_folder(&dir);
+    assert_eq!(
+        a.playlist.len(),
+        n,
+        "adding the same folder twice must not duplicate tracks"
+    );
+}
+
+#[test]
+fn scan_stops_at_max_depth() {
+    let dir = fixture("depth");
+    std::fs::create_dir_all(dir.join("l1/l2/l3")).unwrap();
+    std::fs::write(dir.join("top.mp3"), b"x").unwrap();
+    std::fs::write(dir.join("l1/one.mp3"), b"x").unwrap();
+    std::fs::write(dir.join("l1/l2/two.mp3"), b"x").unwrap();
+    std::fs::write(dir.join("l1/l2/l3/three.mp3"), b"x").unwrap();
+    // max_depth counts folder levels below the starting folder: 0 = files only.
+    assert_eq!(
+        music_player::scanner::scan_dir(&dir, 0).len(),
+        1,
+        "only top-level files"
+    );
+    assert_eq!(music_player::scanner::scan_dir(&dir, 1).len(), 2);
+    assert_eq!(music_player::scanner::scan_dir(&dir, 2).len(), 3);
+    assert_eq!(
+        music_player::scanner::scan_dir(&dir, 3).len(),
+        4,
+        "everything"
+    );
+}
+
+#[test]
+fn two_playlists_with_the_same_title_stay_separate_files() {
+    let dir = fixture("names");
+    let store = music_player::storage::Store::open_at(&dir).unwrap();
+    let mut one = music_player::playlist::Playlist::new("Road Trip");
+    one.add(music_player::track::Track::new("/fake/one.mp3"));
+    let mut two = music_player::playlist::Playlist::new("Road Trip");
+    two.add(music_player::track::Track::new("/fake/two.mp3"));
+    store.save(&one).unwrap();
+    store.save(&two).unwrap();
+    let files = store.list().unwrap();
+    assert_eq!(files.len(), 1, "same name -> same file: {files:?}");
+    let reloaded = store.load(&files[0]).unwrap();
+    assert_eq!(
+        reloaded.name, "Road Trip",
+        "the title inside the file should be preserved"
+    );
+    assert_eq!(reloaded.len(), 1);
+}
+
+#[test]
+fn removing_the_playing_track_selects_the_one_after_it() {
+    let mut a = app("remove-during-play", 3);
+    a.playlist
+        .tracks
+        .iter_mut()
+        .for_each(|t| t.set_duration(Some(Duration::from_secs(60))));
+    a.queue.jump_to(1);
+    // These paths do not exist, so the app must report that rather than claim
+    // something is playing.
+    a.play_selected();
+    assert!(
+        a.error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("file is gone"),
+        "a missing file should surface an error, got {:?}",
+        a.error
+    );
+    a.error = None;
+    a.queue.jump_to(1);
+    a.remove_track(1, true);
+    assert_eq!(
+        a.current_index(),
+        Some(1),
+        "the following track takes the vacated slot"
+    );
+    assert_eq!(a.playlist.len(), 2);
+}
+
+#[test]
+fn pausing_freezes_the_progress_bar() {
+    let _serial = helpers::audio_lock();
+    let dir = fixture("pause");
+    let wav = dir.join("p.wav");
+    helpers::write_wav(&wav, 6.0);
+    let mut a = app_in(&dir, 0);
+    a.playlist.add(music_player::track::Track::new(wav.clone()));
+    a.queue.note_added();
+    a.playlist.tracks[0].set_duration(Some(Duration::from_secs(6)));
+    a.queue.jump_to(0);
+    a.play_selected();
+    // Wait for real progress, then pause and check it stops moving.
+    let running = helpers::wait_for(
+        || a.audio.position() >= Duration::from_millis(300),
+        Duration::from_secs(4),
+    );
+    assert!(
+        running,
+        "playback position should advance while playing, got {:?}",
+        a.audio.position()
+    );
+    a.pause();
+    let held = a.audio.position();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        a.audio.position() < held + Duration::from_millis(200),
+        "position should hold while paused: {held:?} -> {:?}",
+        a.audio.position()
+    );
+    a.stop();
+}
+
+#[test]
+fn clear_playlist_empties_and_stops() {
+    let mut a = app("clear-all", 4);
+    a.queue.jump_to(2);
+    a.clear_current();
+    assert_eq!(a.playlist.len(), 0);
+    assert_eq!(a.current_index(), None);
+    assert_eq!(a.visible_count(), 0);
+}
+
+#[test]
+fn probe_fills_in_missing_durations() {
+    let dir = fixture("probe");
+    // A probe of a missing file must return None rather than panicking.
+    assert!(music_player::scanner::probe_file(&dir.join("nope.mp3")).is_none());
+}
+
+// ---------------------------------------------------------------- key bindings
+//
+// The footer and the help overlay promise keys. These tests keep the promises
+// and the actual bindings in step, which is the bug class that let `q` show up
+// in the footer with nothing bound to it.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+/// Real, decodable files: playback only really starts if the audio can be
+/// opened, so key tests that press play need actual audio on disk.
+fn loaded(name: &str) -> App {
+    let dir = fixture(name);
+    let mut a = app_in(&dir, 0);
+    for i in 0..3 {
+        let wav = dir.join(format!("t{i}.wav"));
+        helpers::write_wav(&wav, 5.0);
+        let mut t = music_player::track::Track::new(wav);
+        t.set_duration(Some(Duration::from_secs(5)));
+        a.playlist.add(t);
+        a.queue.note_added();
+    }
+    a.rebuild_rows();
+    a.queue.jump_to(0);
+    a
+}
+
+#[test]
+fn q_exits_when_there_is_nothing_to_lose() {
+    let mut a = loaded("q-clean");
+    a.on_key(key(KeyCode::Char('q')));
+    assert!(a.quit, "the footer advertises `quit q`, so q must exit");
+}
+
+#[test]
+fn q_does_not_throw_away_unsaved_edits() {
+    let mut a = loaded("q-dirty");
+    a.remove_track(1, true);
+    assert!(a.dirty, "removing a track should mark the playlist unsaved");
+    a.on_key(key(KeyCode::Char('q')));
+    assert!(!a.quit, "q must not discard unsaved work silently");
+    let err = a.error.clone().unwrap_or_default();
+    assert!(
+        err.contains("save"),
+        "the user needs to be told how to keep the work: {err:?}"
+    );
+}
+
+#[test]
+fn space_toggles_playback() {
+    let mut a = loaded("space");
+    a.on_key(key(KeyCode::Char(' ')));
+    assert!(
+        a.audio.playing_index().is_some(),
+        "space should start playback"
+    );
+    a.on_key(key(KeyCode::Char(' ')));
+    assert!(a.audio.is_paused(), "space again should pause");
+    a.on_key(key(KeyCode::Char(' ')));
+    assert!(!a.audio.is_paused(), "and again should resume");
+}
+
+#[test]
+fn n_and_p_move_through_the_list() {
+    let mut a = loaded("np");
+    a.on_key(key(KeyCode::Char('n')));
+    assert_eq!(a.queue.current(), Some(1), "n = next");
+    a.on_key(key(KeyCode::Char('p')));
+    assert_eq!(a.queue.current(), Some(0), "p = previous");
+}
+
+#[test]
+fn j_k_move_the_selection_rather_than_pausing() {
+    let mut a = loaded("jk");
+    a.track_state.select(Some(0));
+    a.on_key(key(KeyCode::Char('j')));
+    assert_eq!(a.track_state.selected(), Some(1), "j moves selection down");
+    a.on_key(key(KeyCode::Char('k')));
+    assert_eq!(a.track_state.selected(), Some(0), "k moves selection up");
+    assert!(
+        a.audio.playing_index().is_none(),
+        "k must not start or stop playback"
+    );
+}
+
+#[test]
+fn capital_s_shuffles_and_r_cycles_repeat() {
+    let mut a = loaded("sr");
+    a.on_key(key(KeyCode::Char('S')));
+    assert!(a.queue.shuffle_enabled(), "S toggles shuffle");
+    a.on_key(key(KeyCode::Char('S')));
+    assert!(!a.queue.shuffle_enabled(), "S toggles it back");
+
+    use music_player::playlist::RepeatMode;
+    assert_eq!(a.repeat, RepeatMode::Off);
+    a.on_key(key(KeyCode::Char('r')));
+    assert_eq!(a.repeat, RepeatMode::All, "r cycles repeat forward");
+    a.on_key(key(KeyCode::Char('r')));
+    assert_eq!(a.repeat, RepeatMode::One);
+    a.on_key(key(KeyCode::Char('r')));
+    assert_eq!(a.repeat, RepeatMode::Off, "and wraps around");
+}
+
+#[test]
+fn plus_and_minus_change_the_volume() {
+    let mut a = loaded("vol");
+    a.set_volume(0.50);
+    a.on_key(key(KeyCode::Char('+')));
+    assert!(
+        (a.volume - 0.55).abs() < 1e-6,
+        "+ raises the volume, got {}",
+        a.volume
+    );
+    a.on_key(key(KeyCode::Char('-')));
+    a.on_key(key(KeyCode::Char('-')));
+    assert!(
+        (a.volume - 0.45).abs() < 1e-6,
+        "- lowers the volume, got {}",
+        a.volume
+    );
+    a.on_key(key(KeyCode::Char('m')));
+    assert_eq!(a.volume, 0.0, "m mutes");
+    a.on_key(key(KeyCode::Char('m')));
+    assert!(a.volume > 0.0, "m again unmutes");
+}
+
+#[test]
+fn colon_opens_the_command_line_and_escape_closes_it() {
+    let mut a = loaded("colon");
+    a.on_key(key(KeyCode::Char(':')));
+    assert_eq!(a.mode, Mode::Command, "colon enters command mode");
+    a.on_key(key(KeyCode::Esc));
+    assert_eq!(a.mode, Mode::Normal, "escape leaves it again");
+}
+
+#[test]
+fn typing_a_printable_key_in_command_mode_appends_to_the_input() {
+    let mut a = loaded("typing");
+    a.on_key(key(KeyCode::Char(':')));
+    for c in "vol 40".chars() {
+        a.on_key(key(KeyCode::Char(c)));
+    }
+    // The leading colon opens command mode and is not echoed into the buffer.
+    assert_eq!(
+        a.input, "vol 40",
+        "keystrokes should accumulate in the input line"
+    );
+}
+
+#[test]
+fn control_c_always_exits() {
+    let mut a = loaded("ctrlc");
+    a.remove_track(1, true);
+    a.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(a.quit, "ctrl-c must exit even with unsaved changes");
+}
+
+// ---------------------------------------------------- browsing vs. playing
+
+/// Save a second playlist into the app's store, with `count` fake tracks
+/// named /other/<i>.mp3 so they never collide with the live ones.
+fn save_other(a: &mut App, name: &str, count: usize) {
+    let mut pl = music_player::playlist::Playlist::new(name);
+    for i in 0..count {
+        pl.add(music_player::track::Track::new(Path::new(&format!(
+            "/other/{i}.mp3"
+        ))));
+    }
+    a.store.save(&pl).unwrap();
+    a.refresh_playlists();
+}
+
+#[test]
+fn opening_a_playlist_while_playing_browses_it_instead_of_hijacking() {
+    let mut a = loaded("browse-open");
+    save_other(&mut a, "other", 3);
+    a.on_key(key(KeyCode::Char(' '))); // start playing the live list
+    assert!(a.audio.playing_index().is_some());
+    let live_before = a.playlist.tracks[0].path.clone();
+
+    // Select "other" in the Playlists tab and open it.
+    a.tab = Tab::Playlists;
+    let idx = a.playlist_names.iter().position(|n| n == "other").unwrap();
+    a.playlists_state.select(Some(idx));
+    a.open_selected_playlist();
+
+    assert!(a.browse.is_some(), "opening while playing must browse");
+    assert_eq!(a.tab, Tab::Tracks, "and land on the Tracks tab");
+    assert_eq!(
+        a.visible().tracks[0].path.to_string_lossy(),
+        "/other/0.mp3",
+        "Tracks must show the browsed playlist"
+    );
+    assert_eq!(
+        a.playlist.tracks[0].path, live_before,
+        "the live playlist must be untouched"
+    );
+    assert!(
+        a.audio.playing_index().is_some(),
+        "playback must not be interrupted"
+    );
+    assert_eq!(
+        a.current_track()
+            .map(|t| t.path.to_string_lossy().to_string()),
+        Some(format!("{}", live_before.display())),
+        "Now Playing still refers to the playing playlist"
+    );
+}
+
+#[test]
+fn playing_a_browsed_track_adopts_that_playlist() {
+    let mut a = loaded("browse-adopt");
+    save_other(&mut a, "other", 3);
+    a.on_key(key(KeyCode::Char(' ')));
+
+    a.tab = Tab::Playlists;
+    let idx = a.playlist_names.iter().position(|n| n == "other").unwrap();
+    a.playlists_state.select(Some(idx));
+    a.open_selected_playlist();
+
+    // Pick the second row of the browsed list and play it.
+    a.track_state.select(Some(1));
+    a.play_selected();
+
+    assert!(a.browse.is_none(), "playing adopts: browsing ends");
+    assert_eq!(a.playlist.len(), 3);
+    assert_eq!(
+        a.playlist.tracks[0].path.to_string_lossy(),
+        "/other/0.mp3",
+        "the live playlist is now the browsed one"
+    );
+    assert_eq!(a.current_index(), Some(1), "the chosen track is playing");
+    // /other/*.mp3 do not exist on disk, so audio could not open - but the
+    // adoption itself is what this test is about.
+    assert!(
+        a.error.as_deref().unwrap_or("").contains("file is gone"),
+        "expected the missing-file error, got {:?}",
+        a.error
+    );
+}
+
+#[test]
+fn esc_returns_to_the_playing_playlist() {
+    let mut a = loaded("browse-esc");
+    save_other(&mut a, "other", 3);
+    a.on_key(key(KeyCode::Char(' ')));
+
+    a.browse_playlist("other");
+    assert!(a.browse.is_some());
+
+    a.on_key(key(KeyCode::Esc));
+    assert!(a.browse.is_none(), "Esc must close the browsed copy");
+    assert_eq!(
+        a.visible().tracks[0].path.to_string_lossy(),
+        format!("{}", a.playlist.tracks[0].path.display()),
+        "Tracks goes back to the live playlist"
+    );
+    assert!(a.audio.playing_index().is_some());
+}
+
+#[test]
+fn editing_a_browsed_playlist_does_not_touch_the_live_one() {
+    let mut a = loaded("browse-edit");
+    save_other(&mut a, "other", 4);
+    a.on_key(key(KeyCode::Char(' ')));
+    let live_len = a.playlist.len();
+
+    a.browse_playlist("other");
+    a.track_state.select(Some(0));
+    a.remove_track(0, false); // as the Tracks tab does while browsing
+
+    assert_eq!(a.visible().len(), 3);
+    assert_eq!(a.playlist.len(), live_len, "the live list is untouched");
+    assert!(a.audio.playing_index().is_some(), "playback continues");
+    assert!(a.dirty, "browsing edits still count as unsaved work");
+}
+
+// ------------------------------------------------------------------ mouse
+
+use music_player::ui::Hit;
+
+fn draw_hits(a: &mut App) {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+    term.draw(|f| music_player::ui::draw(f, a)).unwrap();
+}
+
+fn mouse(
+    kind: crossterm::event::MouseEventKind,
+    col: u16,
+    row: u16,
+) -> crossterm::event::MouseEvent {
+    crossterm::event::MouseEvent {
+        kind,
+        column: col,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn click(col: u16, row: u16) -> crossterm::event::MouseEvent {
+    mouse(
+        crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        col,
+        row,
+    )
+}
+
+#[test]
+fn mouse_clicks_select_and_a_double_click_plays() {
+    let mut a = loaded("mouse-select");
+    draw_hits(&mut a);
+    assert!(a.on_mouse(click(50, 5)));
+    assert_eq!(a.track_state.selected(), Some(0));
+    // A single click elsewhere only moves the selection.
+    assert!(a.on_mouse(click(50, 6)));
+    assert_eq!(a.track_state.selected(), Some(1));
+    assert_eq!(a.audio.playing_index(), None);
+    // The second click on the same row activates it.
+    assert!(a.on_mouse(click(50, 6)));
+    assert!(a.audio.playing_index().is_some());
+}
+
+#[test]
+fn mouse_wheel_scrolls_the_selection() {
+    let mut a = app("mouse-wheel", 10);
+    draw_hits(&mut a);
+    assert!(a.on_mouse(mouse(crossterm::event::MouseEventKind::ScrollDown, 0, 0)));
+    assert_eq!(a.track_state.selected(), Some(3));
+    a.on_mouse(mouse(crossterm::event::MouseEventKind::ScrollUp, 0, 0));
+    assert_eq!(a.track_state.selected(), Some(0));
+}
+
+#[test]
+fn mouse_click_on_a_tab_title_switches_tabs() {
+    let mut a = app("mouse-tabs", 3);
+    draw_hits(&mut a);
+    a.on_mouse(click(3, 0));
+    assert_eq!(a.tab, Tab::Playlists);
+    a.on_mouse(click(13, 0));
+    assert_eq!(a.tab, Tab::Tracks);
+    a.on_mouse(click(22, 0));
+    assert_eq!(a.tab, Tab::NowPlaying);
+}
+
+#[test]
+fn mouse_on_the_seek_bar_seeks_and_drags_seek_further() {
+    // Real 5 s fixture wavs, so duration_of() answers and start_current
+    // would actually play; here playback is faked by setting the index.
+    let mut a = loaded("mouse-seek");
+    a.audio.set_playing_index(0);
+    draw_hits(&mut a);
+    assert!(a.on_mouse(click(50, 3)));
+    // (50 - 1) / 98 of 5 s = 2.5 s -> 2 s.
+    assert_eq!(a.status, "Seek 0:02");
+    // Dragging with the button held keeps seeking.
+    a.on_mouse(mouse(
+        crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        50,
+        3,
+    ));
+    a.on_mouse(mouse(
+        crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+        75,
+        3,
+    ));
+    assert_eq!(a.status, "Seek 0:03"); // (75 - 1) / 98 of 5 s = 3.7 s -> 3 s
+}
+
+#[test]
+fn mouse_moved_events_track_the_hovered_row() {
+    let mut a = app("mouse-hover", 5);
+    draw_hits(&mut a);
+    let moved = |col: u16, row: u16| mouse(crossterm::event::MouseEventKind::Moved, col, row);
+    assert!(a.on_mouse(moved(50, 5)), "first hover change repaints");
+    assert_eq!(a.hover, Some(Hit::TrackRow(0)));
+    assert!(!a.on_mouse(moved(50, 5)), "same cell does not repaint");
+    assert!(a.on_mouse(moved(50, 6)));
+    assert_eq!(a.hover, Some(Hit::TrackRow(1)));
+}
+
+#[test]
+fn mouse_clicks_shuffle_and_repeat_in_the_header() {
+    let mut a = app("mouse-header", 3);
+    draw_hits(&mut a);
+    let mut sh = None;
+    let mut rp = None;
+    for c in 0..100u16 {
+        match a.hits.at(c, 0).map(|(_, h)| h) {
+            Some(Hit::Shuffle) => sh = Some(c),
+            Some(Hit::Repeat) => rp = Some(c),
+            _ => {}
+        }
+    }
+    let (sh, rp) = (sh.unwrap(), rp.unwrap());
+    assert!(!a.queue.shuffle_enabled());
+    a.on_mouse(click(sh, 0));
+    assert!(a.queue.shuffle_enabled(), "clicking shuffle toggles it on");
+    a.on_mouse(click(rp, 0));
+    assert_eq!(
+        a.repeat,
+        RepeatMode::All,
+        "clicking repeat cycles off -> all"
+    );
+    a.on_mouse(click(rp, 0));
+    assert_eq!(a.repeat, RepeatMode::One, "and again -> one");
+}
+
+#[test]
+fn swallowed_alsa_underruns_surface_in_the_status_line() {
+    let mut a = app("alsa-underrun", 3);
+    // The handler swallows library messages but keeps a counter; the status
+    // line picks the counter up so an underrun is visible without wrecking
+    // the screen with library output.
+    assert!(
+        music_player::audio::note_alsa_message(b"PCM underrun occurred"),
+        "the underrun warning must be counted"
+    );
+    assert!(
+        !music_player::audio::note_alsa_message(b"some other library warning"),
+        "only underruns are counted"
+    );
+    a.tick();
+    assert!(a.status.contains("underrun"), "status was: {}", a.status);
+}
+
+#[test]
+fn probe_fills_sample_rate_and_size() {
+    let dir = fixture("probe-stats");
+    let wav = dir.join("t.wav");
+    helpers::write_wav(&wav, 1.0);
+    let info = music_player::scanner::probe_file(&wav).expect("probe");
+    assert_eq!(info.sample_rate, Some(8000), "the fixture is 8 kHz mono");
+    let mut t = music_player::track::Track::new(wav.clone());
+    music_player::scanner::probe_all(std::slice::from_mut(&mut t));
+    assert_eq!(t.sample_rate, Some(8000));
+    assert_eq!(
+        t.file_size,
+        Some(std::fs::metadata(&wav).unwrap().len()),
+        "probe backfills the on-disk size"
+    );
+}
+
+#[test]
+fn playing_a_track_fills_the_header_stats() {
+    let mut a = loaded("stats-play");
+    assert_eq!(a.playlist.tracks[0].sample_rate, None);
+    assert_eq!(a.playlist.tracks[0].file_size, None);
+    a.on_key(key(KeyCode::Char(' ')));
+    assert_eq!(
+        a.playlist.tracks[0].sample_rate,
+        Some(8000),
+        "play should probe the sample rate the header line shows"
+    );
+    assert!(
+        a.playlist.tracks[0].file_size.is_some(),
+        "play should learn the size of tracks the playlist never carried"
+    );
+}

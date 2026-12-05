@@ -1,0 +1,38 @@
+[package]
+name = "music-player"
+version = "0.1.0"
+edition = "2021"
+# Floor comes from the locked graph, not from our own code: zip 9.9 declares
+# rust-version 1.89; before that it was 1.88 (encoding_rs, instability and
+# darling via ratatui). Bumping a lockfile can raise this; check with
+# `cargo tree -e normal` + each crate's rust-version before lowering it.
+rust-version = "1.89"
+description = "Terminal music player: scan a folder, save it as a playlist, play/pause/seek, shuffle, repeat, edit playlists"
+license = "MIT"
+
+[lib]
+name = "music_player"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kkmp"
+path = "src/main.rs"
+
+[dependencies]
+rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
+
+# Direct only to install a silent ALSA library error handler (see audio.rs);
+# rodio already pulls it in on Linux, so the lockfile does not change.
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa-sys = "0.3"
+symphonia = { version = "0.5", features = ["all"] }
+crossterm = "0.28"
+ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+rar-reader = "0.1.0"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+
+[profile.release]
+opt-level = 3

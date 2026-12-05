@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    name: fmt + clippy + test + real TUI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # alsa-sys needs <alsa/asoundlib.h> and libasound to link. ffmpeg is only
+      # needed to generate the throwaway test library for the pty driver.
+      - name: System dependencies
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config ffmpeg
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      # One script, identical locally and here: rustfmt, clippy -D warnings, and
+      # the test suite run headless (check.sh sets KKMP_NO_AUDIO=1).
+      - name: Gates
+        run: ./scripts/check.sh
+
+      # The real binary in a real pty: terminal setup/teardown, the event loop,
+      # real key decoding, a playlist actually written to disk. Fails the build
+      # if the screen contents are wrong, not just if the process crashes.
+      - name: Real TUI in a real pty
+        run: ./scripts/check.sh --pty-only
