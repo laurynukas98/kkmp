@@ -442,3 +442,26 @@ fn loading_overlay_shows_metadata_progress() {
     let buf = render(&mut a, 80, 24);
     assert!(buf.contains("Reading titles & tags… 3/10"));
 }
+
+/// A fullwidth title used to undercount its width, so the now-playing stats
+/// block was padded past the panel's right edge and clipped off the line.
+#[test]
+fn fullwidth_titles_keep_the_now_playing_stats_on_the_line() {
+    let mut a = populated("fullwidth-now");
+    {
+        let t = &mut a.playlist.tracks[0];
+        t.title = Some("・－・・ －－－ ・・・－ ・".into());
+        t.artist = Some("Alpha".into());
+        t.sample_rate = Some(44_100);
+        t.file_size = Some(296_000_000);
+        t.set_duration(Some(std::time::Duration::from_secs(296)));
+    }
+    a.audio.set_playing_index(0);
+    let screen = render(&mut a, 100, 24);
+    assert!(screen.contains("44.1kHz"), "{}", screen.dump());
+    assert!(
+        screen.contains("282.3M"),
+        "the stats tail was padded off the edge: {}",
+        screen.dump()
+    );
+}
