@@ -199,7 +199,7 @@ impl App {
                     if let Some(i) = self.playlist_names.iter().position(|n| *n == pl.name) {
                         self.playlists_state.select(Some(i));
                     }
-                    self.status = format!("Saved {} tracks to {}", pl.len(), path.display());
+                    self.status = saved_status(pl.len(), &path);
                 }
                 Err(e) => self.error = Some(e.to_string()),
             }
@@ -233,7 +233,7 @@ impl App {
                 if let Some(i) = self.playlist_names.iter().position(|n| n == &name) {
                     self.playlists_state.select(Some(i));
                 }
-                self.status = format!("Saved {} tracks to {}", self.playlist.len(), path.display());
+                self.status = saved_status(self.playlist.len(), &path);
             }
             Err(e) => self.error = Some(e.to_string()),
         }
@@ -653,7 +653,7 @@ impl App {
                 if let Some(i) = self.playlist_names.iter().position(|n| n == &name) {
                     self.playlists_state.select(Some(i));
                 }
-                self.status = format!("Saved {count} tracks to {}", path.display());
+                self.status = saved_status(count, &path);
             }
             Err(e) => self.error = Some(e.to_string()),
         }
@@ -792,4 +792,10 @@ impl App {
         self.rebuild_rows();
         self.status = "Cleared all tracks".into();
     }
+}
+
+/// "Saved N track(s) to …" — one track is not "tracks".
+fn saved_status(count: usize, path: &std::path::Path) -> String {
+    let noun = if count == 1 { "track" } else { "tracks" };
+    format!("Saved {count} {noun} to {}", path.display())
 }

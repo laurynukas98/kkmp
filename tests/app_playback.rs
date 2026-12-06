@@ -1747,3 +1747,13 @@ fn mpris_commands_drive_the_app() {
     a.on_mpris(Remote::Quit);
     assert!(a.quit);
 }
+
+#[test]
+fn saved_status_is_pluralized() {
+    let mut one = app("plural-one", 1);
+    one.save_playlist(Some("one"));
+    assert!(one.status.contains("Saved 1 track to"), "{}", one.status);
+    let mut two = app("plural-two", 2);
+    two.save_playlist(Some("two"));
+    assert!(two.status.contains("Saved 2 tracks to"), "{}", two.status);
+}
