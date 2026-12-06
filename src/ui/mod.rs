@@ -250,13 +250,14 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
         let mut x = left.x;
         for t in Tab::ALL {
             let w = t.title().chars().count() as u16;
-            tab_rects.push(Rect {
+            let rect = Rect {
                 x,
                 y: area.y,
                 width: w,
                 height: 1,
-            });
-            hits.push(tab_rects.last().copied().unwrap(), Hit::Tab(t));
+            };
+            tab_rects.push(rect);
+            hits.push(rect, Hit::Tab(t));
             x += w + 1;
         }
     }

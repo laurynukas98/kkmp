@@ -9,6 +9,13 @@ use crate::track::{ImageSpan, TrackRef};
 use rodio::{OutputStream, Sink};
 
 /// Sentinel for "no track selected".
+/// Lock a mutex, ignoring poisoning: a panicked worker must not take the
+/// whole player down with it, and the guarded fields are plain state rather
+/// than invariants.
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub const NONE: usize = usize::MAX;
 
 /// Spectrum bands behind the header equalizer, low to high.
@@ -493,13 +500,13 @@ impl Audio {
                     stream_keep = Some(stream);
                 }
                 Err(e) => {
-                    *shared.audio_error.lock().unwrap() = Some(format!("{e}"));
+                    *lock(&shared.audio_error) = Some(format!("{e}"));
                     shared.audio_dead.store(true, Ordering::SeqCst);
                     simulated = true;
                 }
             },
             Err(e) => {
-                *shared.audio_error.lock().unwrap() = Some(e.to_string());
+                *lock(&shared.audio_error) = Some(e.to_string());
                 shared.audio_dead.store(true, Ordering::SeqCst);
                 simulated = true;
             }
@@ -532,7 +539,7 @@ impl Audio {
 
     fn play_inner(&self, track: TrackRef, paused: bool) {
         if self.simulated {
-            let mut sim = self.sim.lock().unwrap();
+            let mut sim = lock(&self.sim);
             sim.path = Some(track.path.clone());
             sim.duration = None;
             sim.start = Instant::now();
@@ -548,7 +555,7 @@ impl Audio {
 
     pub fn pause(&self) {
         if self.simulated {
-            let mut sim = self.sim.lock().unwrap();
+            let mut sim = lock(&self.sim);
             if !sim.paused {
                 let elapsed = sim.start.elapsed();
                 sim.offset += elapsed;
@@ -562,7 +569,7 @@ impl Audio {
 
     pub fn resume(&self) {
         if self.simulated {
-            let mut sim = self.sim.lock().unwrap();
+            let mut sim = lock(&self.sim);
             if sim.paused {
                 sim.start = Instant::now();
                 sim.paused = false;
@@ -575,7 +582,7 @@ impl Audio {
 
     pub fn stop(&self) {
         if self.simulated {
-            let mut sim = self.sim.lock().unwrap();
+            let mut sim = lock(&self.sim);
             sim.offset = Duration::ZERO;
             sim.start = Instant::now();
             sim.paused = false;
@@ -590,7 +597,7 @@ impl Audio {
 
     pub fn seek(&self, pos: Duration) {
         if self.simulated {
-            let mut sim = self.sim.lock().unwrap();
+            let mut sim = lock(&self.sim);
             sim.offset = pos;
             sim.start = Instant::now();
         } else {
@@ -630,7 +637,7 @@ impl Audio {
 
     pub fn position(&self) -> Duration {
         if self.simulated {
-            let sim = self.sim.lock().unwrap();
+            let sim = lock(&self.sim);
             let raw = if sim.paused {
                 sim.offset
             } else {
@@ -670,7 +677,7 @@ impl Audio {
     }
 
     pub fn audio_error(&self) -> Option<String> {
-        self.shared.audio_error.lock().unwrap().clone()
+        lock(&self.shared.audio_error).clone()
     }
 
     pub fn audio_dead(&self) -> bool {
@@ -686,7 +693,7 @@ impl Audio {
         // With no audio device there is no worker to report the end of a track,
         // so derive it from the simulated clock and the known duration.
         if self.simulated {
-            let mut sim = self.sim.lock().unwrap();
+            let mut sim = lock(&self.sim);
             let pos = if sim.paused {
                 sim.offset
             } else {
@@ -708,7 +715,7 @@ impl Audio {
     /// report an end-of-track the way a real device would.
     pub fn set_sim_duration(&self, d: Option<Duration>) {
         if self.simulated {
-            self.sim.lock().unwrap().duration = d;
+            lock(&self.sim).duration = d;
         }
     }
 
@@ -1264,5 +1271,18 @@ mod viz_tests {
             tap.push(0.0, 16_000);
         }
         assert!(tap.bands.iter().all(|b| b.env < 0.001));
+    }
+
+    #[test]
+    fn a_poisoned_lock_still_lends_its_data() {
+        let m = std::sync::Arc::new(std::sync::Mutex::new(7u8));
+        let m2 = m.clone();
+        std::thread::spawn(move || {
+            let _g = m2.lock().unwrap();
+            panic!("boom");
+        })
+        .join()
+        .ok();
+        assert_eq!(*lock(&m), 7);
     }
 }

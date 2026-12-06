@@ -264,8 +264,7 @@ impl App {
         }
 
         // A pending "delete this playlist?" prompt swallows the next key.
-        if self.confirm_remove.is_some() {
-            let idx = self.confirm_remove.take().unwrap();
+        if let Some(idx) = self.confirm_remove.take() {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                     if let Some(name) = self.playlist_names.get(idx).cloned() {

@@ -415,7 +415,7 @@ impl App {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let next = pending.lock().unwrap().pop();
+                let next = pending.lock().unwrap_or_else(|e| e.into_inner()).pop();
                 let Some((rep, members)) = next else { break };
                 let info = scanner::probe_track(&tracks[rep]);
                 for j in members {
