@@ -6,6 +6,7 @@ pub mod cover;
 pub mod cue;
 pub mod decode;
 pub mod error;
+pub mod mpris;
 pub mod playlist;
 pub mod queue;
 pub mod scanner;

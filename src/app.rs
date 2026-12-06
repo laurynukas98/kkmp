@@ -255,6 +255,10 @@ pub struct App {
     pub show_cover: bool,
     /// Underrun count last surfaced in the status line.
     alsa_underruns_seen: usize,
+    /// MPRIS session-bus handle; None without a session bus or off-platform.
+    pub mpris: Option<crate::mpris::Mpris>,
+    /// Bumped on every seek so MPRIS watchers emit `Seeked`.
+    mpris_seeks: u64,
 
     pub seed: u64,
     pub probe: bool,
@@ -322,6 +326,8 @@ impl App {
             cover_bg: None,
             show_cover: true,
             alsa_underruns_seen: 0,
+            mpris: None,
+            mpris_seeks: 0,
             quit: false,
             help: false,
             show_path: false,
@@ -1804,8 +1810,78 @@ impl App {
             Some(d) => target.min(d.as_secs_f64()),
             None => target,
         };
-        self.audio.seek(Duration::from_secs_f64(target));
-        self.status = format!("Seek {}", fmt_time(Duration::from_secs_f64(target)));
+        self.seek_to(Duration::from_secs_f64(target));
+    }
+
+    /// The one place a seek happens: move the sink, tell the user, and bump
+    /// the counter MPRIS watchers turn into a `Seeked` signal.
+    fn seek_to(&mut self, t: Duration) {
+        self.audio.seek(t);
+        self.mpris_seeks += 1;
+        self.status = format!("Seek {}", fmt_time(t));
+    }
+
+    /// Commands arriving from the desktop over MPRIS.
+    pub fn on_mpris(&mut self, r: crate::mpris::Remote) {
+        use crate::mpris::Remote;
+        match r {
+            Remote::Play => {
+                if self.audio.is_paused() {
+                    self.resume();
+                } else if self.audio.playing_index().is_none() {
+                    self.play_selected();
+                }
+            }
+            Remote::Pause => self.pause(),
+            Remote::PlayPause => self.toggle_play(),
+            Remote::Stop => self.stop(),
+            Remote::Next => self.next_track(),
+            Remote::Prev => self.previous_track(),
+            Remote::Seek(us) => self.seek_by(us.div_euclid(1_000_000)),
+            Remote::SetPosition(us) => {
+                if self.audio.playing_index().is_none() {
+                    self.error = Some("nothing is playing".into());
+                } else if us >= 0 {
+                    self.seek_to(Duration::from_micros(us as u64));
+                }
+            }
+            Remote::Volume(v) => self.set_volume(v as f32),
+            Remote::Quit => self.request_quit(),
+        }
+    }
+
+    /// The snapshot MPRIS publishes: everything a desktop is allowed to know.
+    pub fn mpris_status(&self) -> crate::mpris::Status {
+        let (title, artist, album, path, length_us) = match self.current_track() {
+            Some(t) => (
+                t.display_title(),
+                t.artist.clone().unwrap_or_default(),
+                t.album.clone().unwrap_or_default(),
+                t.path.clone(),
+                t.duration_ms.unwrap_or(0) * 1000,
+            ),
+            None => Default::default(),
+        };
+        crate::mpris::Status {
+            has_track: self.audio.playing_index().is_some() || self.audio.is_paused(),
+            paused: self.audio.is_paused(),
+            title,
+            artist,
+            album,
+            path,
+            length_us,
+            pos_us: self.audio.position().as_micros() as u64,
+            volume: self.volume as f64,
+            can_next: self.playlist.tracks.len() > 1,
+            can_prev: self.playlist.tracks.len() > 1,
+            loop_status: match self.repeat {
+                RepeatMode::Off => "None".into(),
+                RepeatMode::One => "Track".into(),
+                RepeatMode::All => "Playlist".into(),
+            },
+            shuffle: self.queue.shuffle_enabled(),
+            seeks: self.mpris_seeks,
+        }
     }
 
     pub fn seek_to_fraction(&mut self, frac: f64) {
@@ -1815,8 +1891,7 @@ impl App {
         match self.current_duration() {
             Some(d) => {
                 let t = (d.as_secs_f64() * frac.clamp(0.0, 1.0)) as u64;
-                self.audio.seek(Duration::from_secs(t));
-                self.status = format!("Seek {}", fmt_time(Duration::from_secs(t)));
+                self.seek_to(Duration::from_secs(t));
             }
             None => {
                 self.error = Some("duration unknown for this track".into());
@@ -1833,8 +1908,7 @@ impl App {
             Some(d) => secs.min(d.as_secs()),
             None => secs,
         };
-        self.audio.seek(Duration::from_secs(target));
-        self.status = format!("Seek {}", fmt_time(Duration::from_secs(target)));
+        self.seek_to(Duration::from_secs(target));
     }
 
     pub fn current_duration(&self) -> Option<Duration> {
@@ -1897,6 +1971,13 @@ impl App {
     /// Pull worker events (track finished / decode failed) into state changes.
     pub fn tick(&mut self) {
         self.pump_probe();
+        // Desktop commands first, then the snapshot out: one tick, one round.
+        if let Some(r) = self.mpris.as_ref().and_then(|m| m.rx.try_recv().ok()) {
+            self.on_mpris(r);
+        }
+        if let Some(m) = self.mpris.as_ref() {
+            m.publish(&self.mpris_status());
+        }
         let underruns = crate::audio::alsa_underruns();
         if underruns != self.alsa_underruns_seen {
             self.alsa_underruns_seen = underruns;
@@ -2012,6 +2093,13 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
         } else if st.paused {
             app.pause();
         }
+    }
+
+    // Media keys and desktop widgets speak MPRIS; without a session bus the
+    // app simply runs without them.
+    match crate::mpris::start() {
+        Ok(m) => app.mpris = Some(m),
+        Err(e) => app.status = format!("mpris off ({e})"),
     }
 
     let frame_target = Duration::from_millis(120);

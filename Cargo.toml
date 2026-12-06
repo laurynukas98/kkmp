@@ -36,6 +36,7 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 # Keep this table last: a target table swallows every dependency below it.
 [target.'cfg(target_os = "linux")'.dependencies]
 alsa-sys = "0.3"
+zbus = "5"
 
 [profile.release]
 opt-level = 3
