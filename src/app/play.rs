@@ -207,9 +207,18 @@ impl App {
         }
     }
 
-    pub fn seek_by(&mut self, delta_secs: i64) {
+    /// True when a track is loaded; records the error otherwise.
+    pub(crate) fn playing_or_error(&mut self) -> bool {
         if self.audio.playing_index().is_none() {
             self.error = Some("nothing is playing".into());
+            false
+        } else {
+            true
+        }
+    }
+
+    pub fn seek_by(&mut self, delta_secs: i64) {
+        if !self.playing_or_error() {
             return;
         }
         let cur = self.audio.position().as_secs_f64();
@@ -247,9 +256,7 @@ impl App {
             Remote::Prev => self.previous_track(),
             Remote::Seek(us) => self.seek_by(us.div_euclid(1_000_000)),
             Remote::SetPosition(us) => {
-                if self.audio.playing_index().is_none() {
-                    self.error = Some("nothing is playing".into());
-                } else if us >= 0 {
+                if self.playing_or_error() && us >= 0 {
                     self.seek_to(Duration::from_micros(us as u64));
                 }
             }
@@ -308,8 +315,7 @@ impl App {
     }
 
     pub fn jump_to_seconds(&mut self, secs: u64) {
-        if self.audio.playing_index().is_none() {
-            self.error = Some("nothing is playing".into());
+        if !self.playing_or_error() {
             return;
         }
         let target = match self.current_duration() {
