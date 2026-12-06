@@ -1681,3 +1681,69 @@ fn startup_adopt_saves_with_new_and_keeps_dirty_without() {
     ));
     assert!(b.quit, "once saved, q quits");
 }
+
+/// The MPRIS commands a desktop sends must drive the same state machine the
+/// keys do, and the published snapshot must describe the playback truthfully.
+#[test]
+fn mpris_commands_drive_the_app() {
+    use music_player::mpris::Remote;
+
+    let _serial = helpers::audio_lock();
+    let dir = fixture("mpris");
+    let mut a = app_in(&dir, 0);
+    for i in 0..3 {
+        let wav = dir.join(format!("t{i}.wav"));
+        helpers::write_wav(&wav, 5.0);
+        let mut t = music_player::track::Track::new(wav);
+        t.set_duration(Some(Duration::from_secs(5)));
+        a.playlist.add(t);
+        a.queue.note_added();
+    }
+    a.rebuild_rows();
+    a.queue.jump_to(0);
+    a.play_selected();
+    assert!(
+        a.audio.playing_index().is_some(),
+        "playback should have started"
+    );
+
+    let s = a.mpris_status();
+    assert!(s.has_track && !s.paused);
+    assert_eq!(s.state(), "Playing");
+    assert_eq!(s.title, "t0"); // no tag yet: the file stem
+    assert_eq!(s.loop_status, "None");
+    assert!(s.can_next && s.can_prev);
+
+    a.on_mpris(Remote::Pause);
+    assert!(a.audio.is_paused());
+    assert_eq!(a.mpris_status().state(), "Paused");
+    a.on_mpris(Remote::PlayPause);
+    assert!(!a.audio.is_paused());
+
+    let i = a.current_index();
+    a.on_mpris(Remote::Next);
+    assert_ne!(a.current_index(), i);
+
+    a.on_mpris(Remote::SetPosition(2_000_000));
+    let at_two = helpers::wait_for(
+        || (a.audio.position().as_micros() as i64 - 2_000_000).abs() < 500_000,
+        Duration::from_secs(3),
+    );
+    assert!(at_two, "SetPosition should land near 2s");
+
+    a.cycle_repeat();
+    assert_eq!(
+        a.mpris_status().loop_status,
+        match a.repeat {
+            RepeatMode::Off => "None",
+            RepeatMode::One => "Track",
+            RepeatMode::All => "Playlist",
+        }
+    );
+
+    a.on_mpris(Remote::Volume(0.25));
+    assert!((a.volume - 0.25).abs() < 1e-6);
+
+    a.on_mpris(Remote::Quit);
+    assert!(a.quit);
+}

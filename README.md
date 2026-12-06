@@ -14,7 +14,8 @@ playlist editing (reorder, remove, rename, add-to, right-click context menu) · 
 repeat off/all/one · volume & mute · clickable seek bar · cover-art backdrop
 (embedded art, or a cover/folder jacket file on disk or inside the archive) ·
 mouse support · zip/rar/7z archives play without extracting · cue-sheet albums split into tracks · loading screen for scans, tags and track opens · resumes where you
-left off.
+left off · MPRIS2 over D-Bus on Linux: media keys and desktop widgets (or
+`playerctl`) see and control playback; without a session bus it stays off.
 
 **Formats:** whatever symphonia decodes — mp3, m4a/aac, flac, ogg, wav, and more.
 Broken files are reported and skipped, never fatal.
