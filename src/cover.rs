@@ -8,10 +8,15 @@
 //! * **ogg** - a `METADATA_BLOCK_PICTURE=` comment (base64) in the Vorbis
 //!   comment header, within the first pages.
 //!
+//! Rips that carry the jacket as a file instead (`cover.jpg`, `folder.jpg`
+//! & co) are covered too: next to the track on disk, or as a sibling entry in
+//! the same zip/rar/7z. Listing an archive is header-only for all three, and
+//! reading the jacket decompresses just that one entry - never the music.
+//! Embedded art in rar entries is the one skipped case: not worth
+//! decompressing a whole album rip just to peek at its tag.
+//!
 //! Every parser stops at the first picture and never reads more than a few
 //! hundred KB, so this is safe to run per-track during the metadata pass.
-//! Streams that cannot seek (rar entries) are skipped: not worth decompressing
-//! a whole album rip just for its jacket.
 
 use std::io::Read;
 use std::path::Path;
@@ -57,17 +62,21 @@ pub fn extract(path: &Path, entry: Option<&str>) -> Option<Cover> {
                 .map(|e| e.to_ascii_lowercase())
         })?;
 
-    // rar entries would need a full decompression just to peek: skip them.
-    if entry.map(|e| {
+    // Embedded art in a rar entry would need a full decompression just to
+    // peek, so that one case is skipped - but a jacket file sitting beside it
+    // is header-listing only and still applies.
+    let in_rar = entry.map(|e| {
         let aext = path
             .extension()
             .and_then(|x| x.to_str())
             .map(|x| x.to_ascii_lowercase())
             .unwrap_or_default();
         aext == "rar" && !e.is_empty()
-    }) == Some(true)
-    {
-        return None;
+    }) == Some(true);
+    if in_rar {
+        let mut c = standalone_cover(path, entry)?;
+        c.data = strip_to_magic(c.data);
+        return Some(c);
     }
 
     let mut source: Box<dyn Read> = match entry {
@@ -136,67 +145,65 @@ fn mime_for(ext: &str) -> String {
 /// tag: look for `cover.jpg` & co next to the track (on disk) or as a sibling
 /// entry in the same archive directory.
 fn standalone_cover(path: &Path, entry: Option<&str>) -> Option<Cover> {
-    let archive_ext = path
+    match entry {
+        // Inside an archive (zip, rar or 7z): the entry list is header-only
+        // for all three; reading the jacket decompresses just that entry.
+        Some(e) => sibling_cover_in_archive(path, e).or_else(|| disk_cover(path.parent()?)),
+        // On disk: same idea over the track's directory.
+        None => disk_cover(path.parent()?),
+    }
+}
+
+/// A cover-named entry in the same archive directory as the track.
+fn sibling_cover_in_archive(archive: &Path, entry: &str) -> Option<Cover> {
+    let dir = Path::new(entry)
+        .parent()
+        .map(|d| d.to_string_lossy().to_string());
+    let entries = archive::list_all(archive).ok()?;
+    let hit = entries.into_iter().find(|en| {
+        if !is_cover_name(&en.name) || en.size == 0 || en.size > MAX_COVER as u64 {
+            return false;
+        }
+        let parent = Path::new(&en.name)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        match &dir {
+            Some(d) => parent == *d,
+            None => parent.is_empty(),
+        }
+    })?;
+    let ext = Path::new(&hit.name)
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
+        .unwrap_or("jpg")
+        .to_ascii_lowercase();
+    let mut data = Vec::new();
+    archive::open_entry(archive, &hit.name)
+        .and_then(|mut s| s.read_to_end(&mut data))
+        .ok()?;
+    Some(Cover::new(mime_for(&ext), data))
+}
 
-    match entry {
-        // Inside a zip: scan the entry list for a cover file in the same
-        // directory. rar would need decompression to browse - skip.
-        Some(e) if archive_ext == "zip" => {
-            let dir = Path::new(e)
-                .parent()
-                .map(|d| d.to_string_lossy().to_string());
-            let entries = archive::list_all(path).ok()?;
-            let hit = entries.into_iter().find(|en| {
-                if !is_cover_name(&en.name) || en.size == 0 || en.size > MAX_COVER as u64 {
-                    return false;
-                }
-                let parent = Path::new(&en.name)
-                    .parent()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                match &dir {
-                    Some(d) => parent == *d,
-                    None => parent.is_empty(),
-                }
-            })?;
-            let ext = Path::new(&hit.name)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("jpg")
-                .to_ascii_lowercase();
-            let mut data = Vec::new();
-            archive::open_entry(path, &hit.name)
-                .and_then(|mut s| s.read_to_end(&mut data))
-                .ok()?;
-            Some(Cover::new(mime_for(&ext), data))
-        }
-        // On disk: same idea over the track's directory.
-        None => {
-            let dir = path.parent()?;
-            let rd = std::fs::read_dir(dir).ok()?;
-            let hit = rd.flatten().find(|de| {
-                de.path().is_file()
-                    && is_cover_name(&de.file_name().to_string_lossy())
-                    && de
-                        .metadata()
-                        .map(|m| m.len() <= MAX_COVER as u64)
-                        .unwrap_or(false)
-            })?;
-            let ext = hit
-                .file_name()
-                .to_string_lossy()
-                .rsplit_once('.')
-                .map(|(_, e)| e.to_ascii_lowercase())
-                .unwrap_or_default();
-            let data = std::fs::read(hit.path()).ok()?;
-            Some(Cover::new(mime_for(&ext), data))
-        }
-        _ => None,
-    }
+/// A cover-named file in a directory on disk.
+fn disk_cover(dir: &Path) -> Option<Cover> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let hit = rd.flatten().find(|de| {
+        de.path().is_file()
+            && is_cover_name(&de.file_name().to_string_lossy())
+            && de
+                .metadata()
+                .map(|m| m.len() <= MAX_COVER as u64)
+                .unwrap_or(false)
+    })?;
+    let ext = hit
+        .file_name()
+        .to_string_lossy()
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let data = std::fs::read(hit.path()).ok()?;
+    Some(Cover::new(mime_for(&ext), data))
 }
 
 // --------------------------------------------------------------------- ID3v2
@@ -793,6 +800,68 @@ mod tests {
         assert_eq!(c2.data, b"PNGDATA");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn standalone_cover_from_7z_and_from_the_archive_directory() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("kkmp_cover_7z_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 7z: the same sibling rule as zip - listing is header-only.
+        let z7 = dir.join("lib.7z");
+        let file = std::fs::File::create(&z7).unwrap();
+        let mut w = sevenz_rust2::ArchiveWriter::new(file).unwrap();
+        w.push_archive_entry(
+            sevenz_rust2::ArchiveEntry::new_file("album/01 - t.flac"),
+            Some(std::io::Cursor::new(b"fLaCnope".to_vec())),
+        )
+        .unwrap();
+        w.push_archive_entry(
+            sevenz_rust2::ArchiveEntry::new_file("album/folder.jpg"),
+            Some(std::io::Cursor::new(b"JPGDATA".to_vec())),
+        )
+        .unwrap();
+        w.finish().unwrap();
+        let c = extract(&z7, Some("album/01 - t.flac")).unwrap();
+        assert_eq!(c.data, b"JPGDATA", "7z siblings carry the jacket too");
+
+        // Nothing inside the archive: fall back to the archive's own directory.
+        let z2 = dir.join("lib2.zip");
+        let file = std::fs::File::create(&z2).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts: zip::write::FileOptions<'_, '_, ()> =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("album/01 - t.flac", opts).unwrap();
+        zip.write_all(b"fLaCnope").unwrap();
+        zip.finish().unwrap();
+        std::fs::write(dir.join("cover.jpg"), b"OUTSIDE").unwrap();
+        let c2 = extract(&z2, Some("album/01 - t.flac")).unwrap();
+        assert_eq!(
+            c2.data, b"OUTSIDE",
+            "a jacket beside the archive still shows"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs KKMP_RAR_SAMPLE: a rar album carrying its jacket as a file"]
+    fn standalone_cover_from_a_real_rar() {
+        let path = std::env::var("KKMP_RAR_SAMPLE").expect("set KKMP_RAR_SAMPLE");
+        let path = Path::new(&path);
+        let entries = archive::list_all(path).unwrap();
+        let track = entries.iter().find(|e| {
+            Path::new(&e.name).extension().is_some_and(|x| {
+                ["flac", "m4a", "mp3", "ogg", "wav"]
+                    .contains(&x.to_string_lossy().to_ascii_lowercase().as_str())
+            })
+        });
+        let track = track.expect("an audio entry in the sample");
+        let c = extract(path, Some(&track.name))
+            .expect("the jacket file beside the track, inside the rar");
+        assert!(c.data.len() > 16, "cover bytes look too short");
     }
 
     #[test]

@@ -11,7 +11,8 @@ repeat it — all inside your terminal. One Rust binary, no server, no browser.
 **Features:** three tabs (Playlists / Tracks / Now Playing) · playlists saved
 as plain JSON · recursive folder scan with tags and durations · filtering ·
 playlist editing (reorder, remove, rename, add-to, right-click context menu) · shuffle with a seed ·
-repeat off/all/one · volume & mute · clickable seek bar · cover-art backdrop ·
+repeat off/all/one · volume & mute · clickable seek bar · cover-art backdrop
+(embedded art, or a cover/folder jacket file on disk or inside the archive) ·
 mouse support · zip/rar/7z archives play without extracting · cue-sheet albums split into tracks · loading screen for scans, tags and track opens · resumes where you
 left off.
 
