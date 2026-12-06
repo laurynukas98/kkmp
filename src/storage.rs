@@ -5,9 +5,34 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 use crate::playlist::Playlist;
 
+/// The platform's per-user config home: `%APPDATA%\kkmp` on Windows (Roaming
+/// AppData is where Windows apps keep per-user settings; `HOME` is usually
+/// unset there, which once sent playlists into the terminal's working
+/// directory), `$HOME/.config/kkmp` elsewhere.
+fn config_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        for var in ["APPDATA", "USERPROFILE"] {
+            if let Ok(dir) = std::env::var(var) {
+                if !dir.is_empty() {
+                    return Some(PathBuf::from(dir).join("kkmp"));
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return Some(PathBuf::from(home).join(".config").join("kkmp"));
+        }
+    }
+    None
+}
+
 /// Where playlists are persisted.
 ///
-/// Precedence: `$KKMP_HOME` > `$XDG_CONFIG_HOME/kkmp` > `~/.config/kkmp` >
+/// Precedence: `$KKMP_HOME` > `$XDG_CONFIG_HOME/kkmp` > platform config home
+/// (`%APPDATA%\kkmp` on Windows, `~/.config/kkmp` elsewhere) >
 /// `./.kkmp/playlists` (last one keeps the tool usable without touching the
 /// user's home directory).
 pub struct Store {
@@ -38,13 +63,8 @@ impl Store {
                 return PathBuf::from(x).join("kkmp").join("playlists");
             }
         }
-        if let Ok(home) = std::env::var("HOME") {
-            if !home.is_empty() {
-                return PathBuf::from(home)
-                    .join(".config")
-                    .join("kkmp")
-                    .join("playlists");
-            }
+        if let Some(home) = config_home() {
+            return home.join("playlists");
         }
         PathBuf::from(".kkmp").join("playlists")
     }
@@ -159,6 +179,53 @@ impl Store {
 mod tests {
     use super::*;
     use crate::track::Track;
+
+    /// The config folder follows the platform home, never the terminal's
+    /// working directory: a Windows box without $HOME used to land in ./.kkmp.
+    #[test]
+    fn default_dir_follows_the_platform_home() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let dir = std::env::temp_dir().join(format!("kkmp_home_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // The explicit override still wins over everything.
+        std::env::set_var("KKMP_HOME", &dir);
+        assert_eq!(Store::default_dir(), dir.join("playlists"));
+        std::env::remove_var("KKMP_HOME");
+
+        #[cfg(windows)]
+        let var = "APPDATA";
+        #[cfg(not(windows))]
+        let var = "HOME";
+        let saved = std::env::var(var).ok();
+        let saved_xdg = std::env::var("XDG_CONFIG_HOME").ok();
+        std::env::set_var(var, &dir);
+        std::env::remove_var("XDG_CONFIG_HOME");
+        #[cfg(windows)]
+        let want = dir.join("kkmp").join("playlists");
+        #[cfg(not(windows))]
+        let want = dir.join(".config").join("kkmp").join("playlists");
+        assert_eq!(Store::default_dir(), want);
+
+        // No home at all: the last-resort relative folder, not a panic.
+        std::env::remove_var(var);
+        assert_eq!(
+            Store::default_dir(),
+            PathBuf::from(".kkmp").join("playlists")
+        );
+
+        match saved {
+            Some(v) => std::env::set_var(var, v),
+            None => std::env::remove_var(var),
+        }
+        match saved_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn tmp_store(tag: &str) -> Store {
         let dir = std::env::temp_dir().join(format!("kkmp_store_{tag}_{}", std::process::id()));
