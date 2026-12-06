@@ -468,8 +468,24 @@ pub fn normalize_path(p: &str) -> PathBuf {
     }
 }
 
+/// Expand `~` in user-supplied paths: `USERPROFILE` on Windows (`HOME` is
+/// usually unset there), `HOME` elsewhere.
 fn dirs_home() -> Option<String> {
-    std::env::var("HOME").ok().filter(|s| !s.is_empty())
+    #[cfg(not(windows))]
+    {
+        std::env::var("HOME").ok().filter(|s| !s.is_empty())
+    }
+    #[cfg(windows)]
+    {
+        for var in ["USERPROFILE", "HOME"] {
+            if let Ok(h) = std::env::var(var) {
+                if !h.is_empty() {
+                    return Some(h);
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Suggest a playlist name from a folder name.

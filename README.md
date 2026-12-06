@@ -69,7 +69,8 @@ kkmp [OPTIONS] [FOLDER]
   --shuffle             shuffle the queue
   --repeat <m>          off (default) | all | one
   --volume <0-100>      starting volume (default 100)
-  --config <dir>        playlist directory (default ~/.config/kkmp/playlists)
+  --config <dir>        playlist directory (default: platform config,
+                       %APPDATA%\kkmp on Windows, ~/.config/kkmp elsewhere)
   --no-probe            skip tag/duration reading (fastest scan)
   --max-depth <n>       folder scan depth (default 6)
   --seek-step <secs>    seek step for left/right (default 10)
@@ -144,7 +145,8 @@ Press `:` to open the command line (`:help` lists everything). The common ones:
 Both track tables share the column set from the header menu, and the flexible
 columns (title, artist, album) widen to fill the space when one is hidden.
 
-Playlists live in `~/.config/kkmp/playlists/*.json` — plain, editable JSON.
+Playlists live in the platform config folder — `~/.config/kkmp/playlists/*.json`
+on Linux/macOS, `%APPDATA%\kkmp\playlists` on Windows — plain, editable JSON.
 
 **Autosave** — once a playlist exists on disk, every edit persists right away:
 removing, moving, sorting, clearing and copying tracks into it all write the
