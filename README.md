@@ -23,7 +23,7 @@ Broken files are reported and skipped, never fatal.
 
 ## Install
 
-You need Rust (≥ 1.89) and the ALSA development headers:
+You need Rust (≥ 1.89); on Linux, also the ALSA development headers:
 
 ```bash
 # Debian / Ubuntu
@@ -41,6 +41,33 @@ Then build and (optionally) install:
 cargo build --release
 cp target/release/kkmp ~/.local/bin/kkmp    # or: cargo install --path .
 ```
+
+### Windows
+
+With Rust installed (`winget install Rustlang.Rustup`, then open a new
+terminal):
+
+```powershell
+cargo build --release
+# the binary is target\release\kkmp.exe - put it anywhere on your PATH:
+New-Item -ItemType Directory -Force "$HOME\bin" | Out-Null
+Copy-Item target\release\kkmp.exe "$HOME\bin\kkmp.exe"
+# or install straight into ~/.cargo/bin:
+cargo install --path .
+```
+
+Run it from any directory - playlists and session live in `%APPDATA%\kkmp`
+(override with `KKMP_HOME` or `--config <dir>`):
+
+```powershell
+kkmp "$HOME\Music"
+kkmp --load "Road Trip"
+```
+
+Any VT-capable console works: Windows Terminal, PowerShell or cmd on
+Windows 10+. From Linux you can cross-build the same exe with
+`rustup target add x86_64-pc-windows-gnu` + mingw-w64 and
+`cargo build --release --target x86_64-pc-windows-gnu`.
 
 ## Quick start
 
