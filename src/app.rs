@@ -1854,12 +1854,7 @@ impl App {
     pub fn mpris_status(&self) -> crate::mpris::Status {
         let (title, artist, album, path, length_us) = match self.current_track() {
             Some(t) => (
-                t.title.clone().unwrap_or_else(|| {
-                    t.path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                }),
+                t.display_title(),
                 t.artist.clone().unwrap_or_default(),
                 t.album.clone().unwrap_or_default(),
                 t.path.clone(),
