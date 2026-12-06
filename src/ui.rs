@@ -1501,6 +1501,10 @@ fn help_lines() -> Vec<Line<'static>> {
         ("r", "cycle repeat: off -> all -> one"),
         ("+ / -", "volume"),
         ("M", "mute"),
+        (
+            "media keys / playerctl",
+            "external transport over MPRIS2 on Linux",
+        ),
         ("v", "show or hide the cover art backdrop"),
         ("j / k or up / down", "move selection"),
         (

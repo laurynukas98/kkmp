@@ -162,6 +162,13 @@ Press `:` to open the command line (`:help` lists everything). The common ones:
 :quit [--force]
 ```
 
+### External control (Linux)
+
+kkmp exposes MPRIS2 over D-Bus, so media keys, `playerctl` and desktop
+widgets see and control playback: play/pause, next/previous, seek and
+volume, with live metadata and position. Without a session bus (bare tty,
+CI) it stays off and nothing changes.
+
 ## How the tabs work
 
 - **Playlists** — your saved playlists.
