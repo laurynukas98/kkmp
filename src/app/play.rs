@@ -57,16 +57,11 @@ impl App {
         // play() resets the simulated clock, so the duration has to be set after.
         // A cue-sheet pseudo-track owns a slice of the image: starting there
         // and stopping at the sheet's end, not at the image's end.
-        let span = self.playlist.tracks[idx]
-            .start_offset_ms
-            .map(|off| crate::audio::ImageSpan {
-                start_ms: off,
-                end_ms: self.playlist.tracks[idx].duration_ms.map(|d| off + d),
-            });
+        let track = self.playlist.tracks[idx].track_ref();
         if paused {
-            self.audio.play_paused(path, entry, span);
+            self.audio.play_paused(track);
         } else {
-            self.audio.play(path, entry, span);
+            self.audio.play(track);
         }
         self.audio.set_sim_duration(self.duration_of(idx));
         self.sync_selection_to_now_playing();
@@ -267,13 +262,14 @@ impl App {
 
     /// The snapshot MPRIS publishes: everything a desktop is allowed to know.
     pub fn mpris_status(&self) -> crate::mpris::Status {
-        let (title, artist, album, path, length_us) = match self.current_track() {
+        let (title, artist, album, path, length_us, id) = match self.current_track() {
             Some(t) => (
                 t.display_title(),
                 t.artist.clone().unwrap_or_default(),
                 t.album.clone().unwrap_or_default(),
                 t.path.clone(),
                 t.duration_ms.unwrap_or(0) * 1000,
+                crate::mpris::track_id(&t.track_ref()),
             ),
             None => Default::default(),
         };
@@ -284,6 +280,7 @@ impl App {
             artist,
             album,
             path,
+            id,
             length_us,
             pos_us: self.audio.position().as_micros() as u64,
             volume: self.volume as f64,

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::track::{ImageSpan, TrackRef};
 use rodio::{OutputStream, Sink};
 
 /// Sentinel for "no track selected".
@@ -36,12 +37,8 @@ pub enum Cmd {
     /// part of the command, so the worker applies it before the first sample
     /// instead of racing a later Pause.
     Play {
-        path: PathBuf,
-        entry: Option<String>,
+        track: TrackRef,
         paused: bool,
-        /// The slice of a shared album image this track owns (cue-sheet
-        /// pseudo-track): where it starts and, when known, where it ends.
-        span: Option<ImageSpan>,
     },
     Pause,
     Resume,
@@ -347,23 +344,10 @@ enum Phase {
     /// queue drains, so it runs as its own step on the worker thread and never
     /// on the UI thread.
     Flush {
-        then: Option<LoadedTrack>,
+        then: Option<TrackRef>,
     },
-    Load(LoadedTrack),
+    Load(TrackRef),
 }
-
-/// The slice of a shared album image a pseudo-track owns. The image keeps
-/// going after `end_ms`; the pseudo-track stops there, and rodio's Finished
-/// event then advances the queue on time instead of at the image's end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ImageSpan {
-    pub start_ms: u64,
-    pub end_ms: Option<u64>,
-}
-
-/// A file on disk, or a named entry inside a zip/rar archive, plus the image
-/// slice when the track is a cue-sheet pseudo-track of a shared image.
-type LoadedTrack = (PathBuf, Option<String>, Option<ImageSpan>);
 
 /// Handle to the audio worker. The worker owns the `OutputStream` (which is
 /// `!Send`) and the `Sink`; the UI only touches atomics and channels.
@@ -536,26 +520,20 @@ impl Audio {
         let _ = self.tx.send(cmd);
     }
 
-    pub fn play(&self, path: PathBuf, entry: Option<String>, span: Option<ImageSpan>) {
-        self.play_inner(path, entry, false, span);
+    pub fn play(&self, track: TrackRef) {
+        self.play_inner(track, false);
     }
 
     /// Queue a track but keep it paused - used when restoring a session that
     /// was paused, so nothing is heard until the user presses play.
-    pub fn play_paused(&self, path: PathBuf, entry: Option<String>, span: Option<ImageSpan>) {
-        self.play_inner(path, entry, true, span);
+    pub fn play_paused(&self, track: TrackRef) {
+        self.play_inner(track, true);
     }
 
-    fn play_inner(
-        &self,
-        path: PathBuf,
-        entry: Option<String>,
-        paused: bool,
-        span: Option<ImageSpan>,
-    ) {
+    fn play_inner(&self, track: TrackRef, paused: bool) {
         if self.simulated {
             let mut sim = self.sim.lock().unwrap();
-            sim.path = Some(path);
+            sim.path = Some(track.path.clone());
             sim.duration = None;
             sim.start = Instant::now();
             sim.offset = Duration::ZERO;
@@ -565,12 +543,7 @@ impl Audio {
             return;
         }
         self.shared.paused.store(paused, Ordering::SeqCst);
-        self.send(Cmd::Play {
-            path,
-            entry,
-            paused,
-            span,
-        });
+        self.send(Cmd::Play { track, paused });
     }
 
     pub fn pause(&self) {
@@ -759,7 +732,7 @@ const TICK: Duration = Duration::from_millis(60);
 /// the only thread that calls the blocking rodio APIs.
 fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: Sink) {
     let mut phase = Phase::Idle;
-    let mut current: Option<LoadedTrack> = None;
+    let mut current: Option<TrackRef> = None;
     let mut pending_seek: Option<Duration> = None;
     let mut quitting = false;
 
@@ -803,13 +776,14 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
                     None => Phase::Idle,
                 };
             }
-            Phase::Load((path, entry, span)) => {
+            Phase::Load(track) => {
+                let TrackRef { path, entry, span } = track;
                 // From here until the source is appended the track is loading:
                 // a solid 7z entry can take seconds to decompress.
                 shared.loading.store(true, Ordering::SeqCst);
                 match open_decoder(&path, entry.as_deref()) {
                     Some(dec) => {
-                        current = Some((path, entry, span));
+                        current = Some(TrackRef { path, entry, span });
                         // Pause *before* appending, not after: a fresh rodio
                         // sink starts in the playing state, and between the
                         // append and the step-4 sync below the device could
@@ -886,7 +860,7 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
 
         // 5. Notice a natural end of track (no commands involved).
         if matches!(phase, Phase::Idle) {
-            if let Some((path, _, _)) = current.clone() {
+            if let Some(TrackRef { path, .. }) = current.clone() {
                 if sink.empty() {
                     current = None;
                     shared.playing.store(NONE, Ordering::SeqCst);
@@ -908,17 +882,12 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
 fn handle_cmd(
     cmd: Cmd,
     phase: &mut Phase,
-    current: &mut Option<LoadedTrack>,
+    current: &mut Option<TrackRef>,
     pending_seek: &mut Option<Duration>,
     shared: &Arc<Shared>,
 ) -> bool {
     match cmd {
-        Cmd::Play {
-            path,
-            entry,
-            paused,
-            span,
-        } => {
+        Cmd::Play { track, paused } => {
             // The flag travels with the command and is applied *here*, before
             // any decoding: a pause that arrives as a separate command could
             // land after the worker already started sound.
@@ -927,9 +896,7 @@ fn handle_cmd(
             // The slice is part of the identity: every pseudo-track of one
             // image shares path and entry, so without it changing pseudo-track
             // would look like re-selecting the current one ("restart from 0").
-            let same = current
-                .as_ref()
-                .is_some_and(|c| c.0 == path && c.1 == entry && c.2 == span);
+            let same = current.as_ref().is_some_and(|c| *c == track);
             if same {
                 // Re-selecting what is already playing means "restart from 0".
                 *pending_seek = Some(Duration::ZERO);
@@ -938,10 +905,10 @@ fn handle_cmd(
             if current.is_some() {
                 // Stop the old track first, then load the new one.
                 *phase = Phase::Flush {
-                    then: Some((path.clone(), entry.clone(), span)),
+                    then: Some(track.clone()),
                 };
             } else {
-                *phase = Phase::Load((path, entry, span));
+                *phase = Phase::Load(track);
             }
             false
         }
@@ -1084,26 +1051,28 @@ mod tests {
     fn a_different_pseudo_track_of_the_same_image_is_a_new_track() {
         let mut phase = Phase::Idle;
         let path = PathBuf::from("/music/image.flac");
-        let mut current = Some((
-            path.clone(),
-            None,
-            Some(ImageSpan {
+        let mut current = Some(TrackRef {
+            path: path.clone(),
+            entry: None,
+            span: Some(ImageSpan {
                 start_ms: 0,
                 end_ms: Some(240_000),
             }),
-        ));
+        });
         let mut pending_seek = None;
         let shared = Arc::new(Shared::default());
 
         handle_cmd(
             Cmd::Play {
-                path,
-                entry: None,
+                track: TrackRef {
+                    path,
+                    entry: None,
+                    span: Some(ImageSpan {
+                        start_ms: 240_000,
+                        end_ms: Some(480_000),
+                    }),
+                },
                 paused: false,
-                span: Some(ImageSpan {
-                    start_ms: 240_000,
-                    end_ms: Some(480_000),
-                }),
             },
             &mut phase,
             &mut current,
@@ -1113,8 +1082,7 @@ mod tests {
         // current.is_some(), so the new slice loads after a flush - the point
         // is that it is NOT the restart branch (a queued seek to zero).
         assert!(
-            matches!(&phase, Phase::Flush { then: Some(t) } if t.2
-                == Some(ImageSpan { start_ms: 240_000, end_ms: Some(480_000) })),
+            matches!(&phase, Phase::Flush { then: Some(t) } if t.span == Some(ImageSpan { start_ms: 240_000, end_ms: Some(480_000) })),
             "the new slice must queue after a flush, not restart"
         );
         assert!(
@@ -1130,7 +1098,11 @@ mod tests {
     #[test]
     fn stop_in_the_same_tick_as_a_seek_drops_the_seek() {
         let mut phase = Phase::Idle;
-        let mut current = Some((PathBuf::from("/music/a.mp3"), None, None));
+        let mut current = Some(TrackRef {
+            path: PathBuf::from("/music/a.mp3"),
+            entry: None,
+            span: None,
+        });
         let mut pending_seek = None;
         let shared = Arc::new(Shared::default());
 
@@ -1177,16 +1149,22 @@ mod tests {
     fn reselecting_the_playing_track_queues_a_restart() {
         let mut phase = Phase::Idle;
         let path = PathBuf::from("/music/a.mp3");
-        let mut current = Some((path.clone(), None, None));
+        let mut current = Some(TrackRef {
+            path: path.clone(),
+            entry: None,
+            span: None,
+        });
         let mut pending_seek = None;
         let shared = Arc::new(Shared::default());
 
         handle_cmd(
             Cmd::Play {
-                path,
-                entry: None,
+                track: TrackRef {
+                    path,
+                    entry: None,
+                    span: None,
+                },
                 paused: false,
-                span: None,
             },
             &mut phase,
             &mut current,
@@ -1209,10 +1187,12 @@ mod tests {
 
         handle_cmd(
             Cmd::Play {
-                path: PathBuf::from("/music/a.mp3"),
-                entry: None,
+                track: TrackRef {
+                    path: PathBuf::from("/music/a.mp3"),
+                    entry: None,
+                    span: None,
+                },
                 paused: true,
-                span: None,
             },
             &mut phase,
             &mut current,

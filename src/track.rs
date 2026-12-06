@@ -126,3 +126,37 @@ impl Track {
         }
     }
 }
+
+/// The slice of a shared album image a pseudo-track owns. The image keeps
+/// going after `end_ms`; the pseudo-track stops there, and rodio's Finished
+/// event then advances the queue on time instead of at the image's end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSpan {
+    pub start_ms: u64,
+    pub end_ms: Option<u64>,
+}
+
+/// Identifies one playable unit: a file on disk, a named entry inside a
+/// zip/rar archive, and the image slice when the track is a cue-sheet
+/// pseudo-track of a shared image. Playback, dedupe and the desktop remote
+/// all speak this one type, so identity cannot drift between them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackRef {
+    pub path: PathBuf,
+    pub entry: Option<String>,
+    pub span: Option<ImageSpan>,
+}
+
+impl Track {
+    /// The playback identity of this track.
+    pub fn track_ref(&self) -> TrackRef {
+        TrackRef {
+            path: self.path.clone(),
+            entry: self.entry.clone(),
+            span: self.start_offset_ms.map(|off| ImageSpan {
+                start_ms: off,
+                end_ms: self.duration_ms.map(|d| off + d),
+            }),
+        }
+    }
+}
