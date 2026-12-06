@@ -119,8 +119,18 @@ fn strip_to_magic(data: Vec<u8>) -> Vec<u8> {
 
 /// Conventional names for a jacket image sitting next to the music, either on
 /// disk or as a sibling entry inside the archive.
-const COVER_STEMS: [&str; 6] = ["cover", "front", "folder", "albumart", "album", "jacket"];
-const COVER_EXTS: [&str; 3] = ["jpg", "jpeg", "png"];
+const COVER_STEMS: [&str; 9] = [
+    "cover",
+    "front",
+    "folder",
+    "albumart",
+    "album_art",
+    "album",
+    "jacket",
+    "art",
+    "coverart",
+];
+const COVER_EXTS: [&str; 5] = ["jpg", "jpeg", "png", "webp", "bmp"];
 
 fn is_cover_name(name: &str) -> bool {
     let p = Path::new(name);
@@ -137,6 +147,8 @@ fn is_cover_name(name: &str) -> bool {
 fn mime_for(ext: &str) -> String {
     match ext {
         "png" => "image/png".into(),
+        "webp" => "image/webp".into(),
+        "bmp" => "image/bmp".into(),
         _ => "image/jpeg".into(),
     }
 }
@@ -914,4 +926,14 @@ mod tests {
             "the glyph choice must not change"
         );
     }
+}
+
+#[test]
+fn jacket_names_match_beyond_the_old_six() {
+    assert!(is_cover_name("art.webp"));
+    assert!(is_cover_name("album_art.jpg"));
+    assert!(is_cover_name("coverart.bmp"));
+    assert!(is_cover_name("COVER.JPEG"));
+    assert!(!is_cover_name("notes.txt"));
+    assert!(!is_cover_name("back.webp"));
 }
