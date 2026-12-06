@@ -27,6 +27,11 @@ pub use commands::AppCommand;
 
 use crate::ui::{Hit, HitMap};
 
+/// Quit guard copy, shared by both quit paths so they cannot drift apart.
+const UNSAVED_GUIDE: &str = "unsaved playlist changes - press :save first, or :quit --force";
+/// Shown when an action needs a selection and there is none.
+const NO_TRACK: &str = "no track selected";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Playlists,

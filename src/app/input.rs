@@ -141,7 +141,7 @@ impl App {
             Some(i) => Some(i),
             None if from_now || !self.browsing() => None,
             None => {
-                self.error = Some("no track selected".into());
+                self.error = Some(NO_TRACK.into());
                 return;
             }
         };
@@ -196,8 +196,7 @@ impl App {
         // Same guard as :quit - losing an hour of editing by tapping one
         // key is the worst possible surprise.
         if self.dirty {
-            self.error =
-                Some("unsaved playlist changes - press :save first, or :quit --force".into());
+            self.error = Some(UNSAVED_GUIDE.into());
         } else {
             self.quit = true;
         }
@@ -495,7 +494,7 @@ impl App {
                         let live = !self.browsing();
                         self.remove_track(i, live)
                     }
-                    None => self.error = Some("no track selected".into()),
+                    None => self.error = Some(NO_TRACK.into()),
                 },
                 KeyCode::Char('I') => {
                     self.mode = Mode::Command;
@@ -536,7 +535,7 @@ impl App {
                 KeyCode::Char('d') => self.move_selected(1, true),
                 KeyCode::Char('x') => match self.now_state.selected() {
                     Some(i) => self.remove_track(i, true),
-                    None => self.error = Some("no track selected".into()),
+                    None => self.error = Some(NO_TRACK.into()),
                 },
                 _ => {}
             },
@@ -665,8 +664,7 @@ impl App {
             AppCommand::Help => self.help = true,
             AppCommand::Quit { force } => {
                 if self.dirty && !force {
-                    self.error =
-                        Some("unsaved playlist changes - use :quit --force or :save first".into());
+                    self.error = Some(UNSAVED_GUIDE.into());
                 } else {
                     self.quit = true;
                 }
@@ -731,7 +729,7 @@ impl App {
                     Some(i) => self.remove_track(i, live),
                     None => match self.selected_track() {
                         Some(i) => self.remove_track(i, live),
-                        None => self.error = Some("no track selected".into()),
+                        None => self.error = Some(NO_TRACK.into()),
                     },
                 }
             }
@@ -749,7 +747,7 @@ impl App {
                     });
                     self.add_track_to(&name);
                 }
-                None => self.error = Some("no track selected".into()),
+                None => self.error = Some(NO_TRACK.into()),
             },
             AppCommand::Probe => {
                 let total = self.visible().len();

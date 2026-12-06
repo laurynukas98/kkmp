@@ -412,7 +412,7 @@ impl App {
 
     pub fn add_track_to(&mut self, playlist: &str) {
         let Some(idx) = self.selected_track() else {
-            self.error = Some("no track selected".into());
+            self.error = Some(NO_TRACK.into());
             return;
         };
         // The selection indexes whatever the Tracks tab shows: while browsing,
@@ -445,14 +445,14 @@ impl App {
             Tab::NowPlaying => match self.now_state.selected() {
                 Some(i) => (i, true, Hit::NowRow(i)),
                 None => {
-                    self.error = Some("no track selected".into());
+                    self.error = Some(NO_TRACK.into());
                     return;
                 }
             },
             Tab::Tracks => match self.selected_track() {
                 Some(i) => (i, !self.browsing(), Hit::TrackRow(i)),
                 None => {
-                    self.error = Some("no track selected".into());
+                    self.error = Some(NO_TRACK.into());
                     return;
                 }
             },
