@@ -29,6 +29,9 @@ pub struct Track {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist: Option<String>,
+    /// Album artist from the tags; shown only when `artist` is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub albumartist: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
     /// Tag year, kept as written in the file ("1994", "1994-05", ...).
@@ -110,6 +113,7 @@ impl Track {
         self.artist
             .clone()
             .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.albumartist.clone().filter(|s| !s.trim().is_empty()))
             .unwrap_or_else(|| String::from("Unknown artist"))
     }
 
@@ -158,5 +162,28 @@ impl Track {
                 end_ms: self.duration_ms.map(|d| off + d),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Track;
+
+    #[test]
+    fn albumartist_shows_when_artist_is_missing() {
+        let mut t = Track::new("/m/a.flac");
+        assert_eq!(t.display_artist(), "Unknown artist");
+        t.albumartist = Some("Various".into());
+        assert_eq!(t.display_artist(), "Various");
+        t.artist = Some("Real".into());
+        assert_eq!(t.display_artist(), "Real");
+    }
+
+    #[test]
+    fn blank_artist_falls_through_to_albumartist() {
+        let mut t = Track::new("/m/a.flac");
+        t.artist = Some("   ".into());
+        t.albumartist = Some("Various".into());
+        assert_eq!(t.display_artist(), "Various");
     }
 }

@@ -454,7 +454,7 @@ impl App {
                     Ok(ProbeMsg::Hit(i, info)) => {
                         q.cursor += 1;
                         if let Some(t) = self.visible_mut().tracks.get_mut(i) {
-                            if apply_probe_info(t, &info) {
+                            if scanner::apply_probe_info(t, &info) {
                                 q.updated += 1;
                             }
                         }
@@ -762,42 +762,6 @@ enum ProbeMsg {
 struct ProbePass {
     stop: Arc<AtomicBool>,
     rx: mpsc::Receiver<ProbeMsg>,
-}
-
-/// Fill the gaps a probe found; true when something changed.
-fn apply_probe_info(t: &mut Track, info: &scanner::ProbeInfo) -> bool {
-    let mut touched = false;
-    if let Some(off) = t.start_offset_ms {
-        // Only the last pseudo-track lacks a length: the image's probed
-        // duration is the album's, and this track's is what remains after
-        // its start offset. Deltas from the sheet stay authoritative.
-        if t.duration_ms.is_none() {
-            if let Some(dur) = info.duration {
-                t.set_duration(Some(dur.saturating_sub(Duration::from_millis(off))));
-                touched = true;
-            }
-        }
-    } else if t.duration_ms.is_none() && info.duration.is_some() {
-        t.set_duration(info.duration);
-        touched = true;
-    }
-    if t.title.is_none() {
-        t.title = info.title.clone();
-        touched = true;
-    }
-    if t.artist.is_none() {
-        t.artist = info.artist.clone();
-        touched = true;
-    }
-    if t.album.is_none() {
-        t.album = info.album.clone();
-        touched = true;
-    }
-    if t.year.is_none() {
-        t.year = info.year.clone();
-        touched = true;
-    }
-    touched
 }
 
 /// Startup work handed from main.rs to run_tui, so the folder scan can run

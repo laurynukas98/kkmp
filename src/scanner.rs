@@ -210,32 +210,7 @@ pub fn probe_all(tracks: &mut [Track]) -> usize {
             continue;
         }
         if let Some(info) = probe_track(t) {
-            let mut touched = false;
-            if t.duration_ms.is_none() && info.duration.is_some() {
-                t.set_duration(info.duration);
-                touched = true;
-            }
-            if t.title.is_none() && info.title.is_some() {
-                t.title = info.title;
-                touched = true;
-            }
-            if t.artist.is_none() && info.artist.is_some() {
-                t.artist = info.artist;
-                touched = true;
-            }
-            if t.album.is_none() && info.album.is_some() {
-                t.album = info.album;
-                touched = true;
-            }
-            if t.year.is_none() && info.year.is_some() {
-                t.year = info.year;
-                touched = true;
-            }
-            if t.sample_rate.is_none() && info.sample_rate.is_some() {
-                t.sample_rate = info.sample_rate;
-                touched = true;
-            }
-            if touched {
+            if apply_probe_info(t, &info) {
                 n += 1;
             }
         }
@@ -246,11 +221,21 @@ pub fn probe_all(tracks: &mut [Track]) -> usize {
 #[derive(Debug, Clone, Default)]
 pub struct ProbeInfo {
     pub duration: Option<Duration>,
+    pub tags: RawTags,
+    pub sample_rate: Option<u32>,
+}
+
+/// Tag values as the probe found them, before they are merged into a Track.
+#[derive(Debug, Default, Clone)]
+pub struct RawTags {
     pub title: Option<String>,
     pub artist: Option<String>,
+    /// Kept apart from `artist` on purpose: a FLAC carrying only ALBUMARTIST
+    /// must not let that key outrank a real ARTIST tag elsewhere in the
+    /// packet.
+    pub albumartist: Option<String>,
     pub album: Option<String>,
     pub year: Option<String>,
-    pub sample_rate: Option<u32>,
 }
 
 /// Read duration + tags for one track, whether it lives on disk or inside a
@@ -312,7 +297,7 @@ where
 
     // Tags in front of the container (ID3v2 on an MP3) are read while probing,
     // so both places must be checked.
-    let mut found = (None, None, None, None);
+    let mut found = RawTags::default();
     if let Some(mut md) = probed.metadata.get() {
         merge_tags(&mut found, collect_tags(&mut md));
     }
@@ -320,8 +305,6 @@ where
         let mut md = probed.format.metadata();
         merge_tags(&mut found, collect_tags(&mut md));
     }
-    let (title, artist, album, year) = found;
-
     // Some containers (notably MP3 without a VBR header) report no frame count,
     // so decode-count as a fallback.
     if duration.is_none() {
@@ -333,10 +316,7 @@ where
     Some(ProbeInfo {
         duration,
         sample_rate: params.sample_rate,
-        title,
-        artist,
-        album,
-        year,
+        tags: found,
     })
 }
 
@@ -371,48 +351,26 @@ fn decode_duration(
     Some(Duration::from_secs(t.seconds) + Duration::from_nanos((t.frac * 1e9) as u64))
 }
 
-fn merge_tags(
-    into: &mut (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ),
-    from: (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ),
-) {
-    let (a, b, c, d) = into;
-    let (w, x, y, z) = from;
-    if a.is_none() && w.is_some() {
-        *a = w;
+fn merge_tags(into: &mut RawTags, from: RawTags) {
+    if into.title.is_none() {
+        into.title = from.title;
     }
-    if b.is_none() && x.is_some() {
-        *b = x;
+    if into.artist.is_none() {
+        into.artist = from.artist;
     }
-    if c.is_none() && y.is_some() {
-        *c = y;
+    if into.albumartist.is_none() {
+        into.albumartist = from.albumartist;
     }
-    if d.is_none() && z.is_some() {
-        *d = z;
+    if into.album.is_none() {
+        into.album = from.album;
+    }
+    if into.year.is_none() {
+        into.year = from.year;
     }
 }
 
-fn collect_tags(
-    meta: &mut symphonia::core::meta::Metadata<'_>,
-) -> (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-) {
-    let mut title = None;
-    let mut artist = None;
-    let mut album = None;
-    let mut year = None;
+fn collect_tags(meta: &mut symphonia::core::meta::Metadata<'_>) -> RawTags {
+    let mut found = RawTags::default();
     if let Some(rev) = meta.skip_to_latest() {
         for tag in rev.tags() {
             let value = match &tag.value {
@@ -425,24 +383,69 @@ fn collect_tags(
                 continue;
             }
             match tag.std_key {
-                Some(StandardTagKey::TrackTitle) => {
-                    if title.is_none() {
-                        title = Some(value);
-                    }
+                Some(StandardTagKey::TrackTitle) if found.title.is_none() => {
+                    found.title = Some(value)
                 }
-                Some(StandardTagKey::Artist) | Some(StandardTagKey::AlbumArtist) => {
-                    if artist.is_none() {
-                        artist = Some(value);
-                    }
+                Some(StandardTagKey::Artist) if found.artist.is_none() => {
+                    found.artist = Some(value)
                 }
-                Some(StandardTagKey::Album) if album.is_none() => album = Some(value),
+                Some(StandardTagKey::AlbumArtist) if found.albumartist.is_none() => {
+                    found.albumartist = Some(value)
+                }
+                Some(StandardTagKey::Album) if found.album.is_none() => found.album = Some(value),
                 // symphonia has no Year key; ID3's TYER/TDAT land on Date.
-                Some(StandardTagKey::Date) if year.is_none() => year = Some(value),
+                Some(StandardTagKey::Date) if found.year.is_none() => found.year = Some(value),
                 _ => {}
             }
         }
     }
-    (title, artist, album, year)
+    found
+}
+
+/// Fill the gaps a probe found; true when something changed. The one place
+/// probe results meet a Track, so the worker pool, `probe_all` and the
+/// playback refresh cannot disagree about what a probe writes.
+pub fn apply_probe_info(t: &mut Track, info: &ProbeInfo) -> bool {
+    let mut touched = false;
+    if let Some(off) = t.start_offset_ms {
+        // Only the last pseudo-track lacks a length: the image's probed
+        // duration is the album's, and this track's is what remains after
+        // its start offset. Deltas from the sheet stay authoritative.
+        if t.duration_ms.is_none() {
+            if let Some(dur) = info.duration {
+                t.set_duration(Some(dur.saturating_sub(Duration::from_millis(off))));
+                touched = true;
+            }
+        }
+    } else if t.duration_ms.is_none() && info.duration.is_some() {
+        t.set_duration(info.duration);
+        touched = true;
+    }
+    if t.title.is_none() {
+        t.title = info.tags.title.clone();
+        touched = true;
+    }
+    if t.artist.is_none() {
+        t.artist = info.tags.artist.clone();
+        touched = true;
+    }
+    if t.albumartist.is_none() {
+        t.albumartist = info.tags.albumartist.clone();
+        touched = true;
+    }
+    if t.album.is_none() {
+        t.album = info.tags.album.clone();
+        touched = true;
+    }
+    if t.year.is_none() {
+        t.year = info.tags.year.clone();
+        touched = true;
+    }
+    if t.sample_rate.is_none() && info.sample_rate.is_some() {
+        t.sample_rate = info.sample_rate;
+        touched = true;
+    }
+    touched
 }
 
 /// Expand `~` and make the path absolute without resolving symlinks.

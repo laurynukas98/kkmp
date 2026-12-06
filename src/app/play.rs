@@ -46,7 +46,7 @@ impl App {
         // once per track, at the moment playback opens the file anyway.
         if self.playlist.tracks[idx].sample_rate.is_none() {
             if let Some(info) = scanner::probe_track(&self.playlist.tracks[idx]) {
-                self.playlist.tracks[idx].sample_rate = info.sample_rate;
+                scanner::apply_probe_info(&mut self.playlist.tracks[idx], &info);
             }
         }
         self.audio.set_playing_index(idx);
