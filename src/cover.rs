@@ -91,6 +91,7 @@ pub fn extract(path: &Path, entry: Option<&str>) -> Option<Cover> {
         "mp3" | "mpa" => id3v2_apic(&mut source),
         "flac" => flac_picture(&mut source),
         "ogg" | "oga" | "opus" => ogg_vorbis_picture(&mut source),
+        "m4a" | "m4b" | "m4v" | "mp4" | "aac" => mp4_covr(&mut source),
         _ => None,
     }
     .or_else(|| standalone_cover(path, entry))
@@ -115,6 +116,59 @@ fn strip_to_magic(data: Vec<u8>) -> Vec<u8> {
         Some(0) | None => data,
         Some(n) => data[n..].to_vec(),
     }
+}
+
+/// Embedded art in the mp4 family lives in a `covr` box, usually inside
+/// `moov` (sometimes under `udta`). Muxers disagree about the format byte in
+/// front of the image, so the payload is sniffed for magic instead.
+fn mp4_covr(r: &mut dyn Read) -> Option<Cover> {
+    covr_walk(r, 0)
+}
+
+fn covr_walk(r: &mut dyn Read, depth: u32) -> Option<Cover> {
+    for _ in 0..4096 {
+        let mut hdr = [0u8; 8];
+        r.read_exact(&mut hdr).ok()?;
+        let size = u32::from_be_bytes(hdr[..4].try_into().unwrap());
+        let kind = &hdr[4..8];
+        let body = match size {
+            0 => u64::MAX,
+            1 => {
+                let mut large = [0u8; 8];
+                r.read_exact(&mut large).ok()?;
+                u64::from_be_bytes(large).saturating_sub(16)
+            }
+            n => u64::from(n).saturating_sub(8),
+        };
+        if kind == b"covr" {
+            let mut payload = Vec::new();
+            (&mut *r).take(body).read_to_end(&mut payload).ok()?;
+            if payload.is_empty() || payload.len() > MAX_COVER {
+                return None;
+            }
+            return cover_from_payload(payload);
+        }
+        if depth < 3 && (kind == b"moov" || kind == b"udta") {
+            if let Some(found) = covr_walk(&mut (&mut *r).take(body), depth + 1) {
+                return Some(found);
+            }
+        }
+        std::io::copy(&mut (&mut *r).take(body), &mut std::io::sink()).ok()?;
+    }
+    None
+}
+
+fn cover_from_payload(payload: Vec<u8>) -> Option<Cover> {
+    let data = strip_to_magic(payload);
+    let head = &data[..data.len().min(4)];
+    let mime = if head.starts_with(b"\x89PNG") {
+        "image/png"
+    } else if head.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else {
+        return None;
+    };
+    Some(Cover::new(mime.into(), data))
 }
 
 /// Conventional names for a jacket image sitting next to the music, either on
@@ -936,4 +990,32 @@ fn jacket_names_match_beyond_the_old_six() {
     assert!(is_cover_name("COVER.JPEG"));
     assert!(!is_cover_name("notes.txt"));
     assert!(!is_cover_name("back.webp"));
+}
+
+#[cfg(test)]
+fn box_of(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut v = (payload.len() as u32 + 8).to_be_bytes().to_vec();
+    v.extend_from_slice(kind);
+    v.extend_from_slice(payload);
+    v
+}
+
+#[test]
+fn covr_box_yields_the_embedded_jpeg() {
+    let dir = std::env::temp_dir().join(format!("kkmp_covr_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let jpeg = b"\xff\xd8\xff\xe0trailing junk".to_vec();
+    let mut payload = vec![0x0d];
+    payload.extend(jpeg.clone());
+    let moov = box_of(b"moov", &box_of(b"covr", &payload));
+    let with = dir.join("with.m4a");
+    std::fs::write(&with, [box_of(b"ftyp", b"isom"), moov.clone()].concat()).unwrap();
+    let c = extract(&with, None).unwrap();
+    assert_eq!(c.mime, "image/jpeg");
+    assert_eq!(c.data, jpeg);
+
+    let without = dir.join("without.m4a");
+    std::fs::write(&without, box_of(b"ftyp", b"isom")).unwrap();
+    assert!(extract(&without, None).is_none());
+    std::fs::remove_dir_all(&dir).ok();
 }
