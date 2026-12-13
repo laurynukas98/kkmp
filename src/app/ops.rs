@@ -138,29 +138,47 @@ impl App {
     /// with no file yet (a fresh scan, not named with :save / --new) keeps
     /// the unsaved marker until the user gives it one.
     pub(crate) fn persist_current(&mut self) {
-        let (pl, name) = if self.browsing() {
-            match self.browse.clone() {
-                Some(b) => {
-                    let name = b.name.clone();
-                    (b, name)
-                }
-                None => return,
+        if self.browsing() {
+            if let Some(b) = self.browse.clone() {
+                let name = b.name.clone();
+                self.persist(&b, &name);
             }
         } else {
-            (self.playlist.clone(), self.active.clone())
-        };
-        if name.is_empty() || !self.store.exists(&name) {
+            let pl = self.playlist.clone();
+            let name = self.active.clone();
+            self.persist(&pl, &name);
+        }
+    }
+
+    /// Persist whichever list an edit actually touched. `live` picks the live
+    /// playback context, false picks the list on screen. Browsing and editing
+    /// are independent: the Now Playing tab always shows the live playlist,
+    /// so editing from there while a browsed copy is open has to save the
+    /// live one - persisting "whatever is open" would drop the edit and
+    /// rewrite an unrelated file.
+    pub(crate) fn persist_edited(&mut self, live: bool) {
+        if live {
+            let pl = self.playlist.clone();
+            let name = self.active.clone();
+            self.persist(&pl, &name);
+        } else {
+            self.persist_current();
+        }
+    }
+
+    fn persist(&mut self, pl: &Playlist, name: &str) {
+        if name.is_empty() || !self.store.exists(name) {
             // Nothing on disk to update yet.
             self.dirty = true;
             return;
         }
-        if let Err(e) = self.store.save(&pl) {
+        if let Err(e) = self.store.save(pl) {
             self.error = Some(e.to_string());
             return;
         }
         // Keep the Playlists tab's cached counts and durations in step with
         // the file we just wrote.
-        self.refresh_meta(&name, &pl);
+        self.refresh_meta(name, pl);
     }
 
     /// Update one playlist's cached (count, duration) in place, without
@@ -762,7 +780,7 @@ impl App {
         if live {
             self.queue.note_removed(index);
         }
-        self.persist_current();
+        self.persist_edited(live);
         self.rebuild_rows();
         if is_playing {
             // Editing away the track that is playing must not leave the audio
@@ -824,7 +842,7 @@ impl App {
         if live {
             self.queue.note_swapped(idx, to);
         }
-        self.persist_current();
+        self.persist_edited(live);
         self.status = if delta < 0 {
             "Moved up".to_string()
         } else {
@@ -834,15 +852,29 @@ impl App {
 
     pub fn sort_current(&mut self) {
         let live = !self.browsing();
-        let playing = if live { self.current_index() } else { None };
+        // Remember *which* track is playing, not where it sits: sorting moves
+        // it, and jumping back to the old index would play a stranger.
+        let playing = if live {
+            self.current_track()
+                .map(|t| (t.path.clone(), t.entry.clone()))
+        } else {
+            None
+        };
         self.visible_mut().sort_tracks();
-        self.persist_current();
+        self.persist_edited(live);
         if live {
-            // The indices moved, so rebuild the order and jump back to the
-            // track that was playing.
+            // The indices moved, so rebuild the order and find the playing
+            // track again at its new position.
             self.queue.set_len(self.playlist.len());
-            if let Some(p) = playing {
-                self.queue.jump_to(p);
+            if let Some((path, entry)) = playing {
+                if let Some(p) = self
+                    .playlist
+                    .tracks
+                    .iter()
+                    .position(|t| t.path == path && t.entry == entry)
+                {
+                    self.queue.jump_to(p);
+                }
             }
         }
         self.rebuild_rows();

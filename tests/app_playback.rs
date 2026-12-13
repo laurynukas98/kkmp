@@ -2005,3 +2005,74 @@ fn deleting_the_playing_playlist_stops_playback() {
     assert_eq!(a.active, "", "the working playlist was cleared");
     assert!(a.playlist.is_empty());
 }
+
+/// Editing the Now Playing list while browsing another playlist edits the
+/// *live* list, so the live list is what has to reach the disk - not the
+/// browsed copy that happens to be open.
+#[test]
+fn editing_now_playing_while_browsing_saves_the_live_playlist() {
+    let dir = fixture("now-live");
+    let store = music_player::storage::Store::open_at(dir.join("cfg")).unwrap();
+    let mut live = music_player::playlist::Playlist::new("Live");
+    for i in 0..3 {
+        live.tracks
+            .push(music_player::track::Track::new(Path::new(&format!(
+                "/fake/{i}.mp3"
+            ))));
+    }
+    store.save(&live).unwrap();
+    let mut other = music_player::playlist::Playlist::new("Other");
+    other
+        .tracks
+        .push(music_player::track::Track::new(Path::new("/fake/o.mp3")));
+    store.save(&other).unwrap();
+
+    let mut a = App::new(store, 42, false, 4, 10);
+    a.active = "Live".into();
+    a.playlist = live;
+    a.queue.set_len(a.playlist.len());
+    a.browse_playlist("Other");
+    assert!(a.browsing(), "precondition: browsing a second playlist");
+
+    // Now Playing always shows the live playlist, whatever is being browsed.
+    a.tab = music_player::app::Tab::NowPlaying;
+    a.now_state.select(Some(1));
+    a.remove_track(1, true);
+
+    assert_eq!(a.playlist.len(), 2, "the live list lost a track");
+    let saved = a.store.load("Live").unwrap();
+    assert_eq!(
+        saved.len(),
+        2,
+        "the live edit must be written back, not dropped"
+    );
+    assert_eq!(
+        a.store.load("Other").unwrap().len(),
+        1,
+        "the browsed playlist must not be rewritten"
+    );
+}
+
+/// `:sort` reorders the list, so the playing track lands somewhere else. The
+/// queue has to follow the *track*, not the index it used to sit at.
+#[test]
+fn sorting_keeps_the_queue_on_the_playing_track() {
+    let mut a = app("sort-live", 3);
+    // Distinct titles so sorting provably reorders the list.
+    let titles = ["c song", "a song", "b song"];
+    for (t, title) in a.playlist.tracks.iter_mut().zip(titles) {
+        t.title = Some(title.into());
+    }
+    // Play the track titled "c song", which sorts last.
+    a.queue.jump_to(0);
+    let played = a.current_track().unwrap().title.clone();
+    assert_eq!(played.as_deref(), Some("c song"));
+
+    a.sort_current();
+
+    assert_eq!(
+        a.current_track().map(|t| t.title.clone()),
+        Some(Some("c song".into())),
+        "sorting must not switch to whatever landed on the old index"
+    );
+}
