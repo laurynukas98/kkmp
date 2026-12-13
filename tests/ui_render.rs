@@ -465,3 +465,174 @@ fn fullwidth_titles_keep_the_now_playing_stats_on_the_line() {
         screen.dump()
     );
 }
+
+/// Drive a delete the way a user does - select the row, `x`, confirm with `y` -
+/// and check the panel itself, not the status line that names what happened.
+#[test]
+fn a_deleted_playlist_disappears_from_the_panel() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+
+    let dir = helpers::fixture("delete-refresh");
+    let store = music_player::storage::Store::open_at(dir.join("cfg")).unwrap();
+    for n in ["Alpha", "Beta"] {
+        store
+            .save(&music_player::playlist::Playlist::new(n))
+            .unwrap();
+    }
+    let mut a = App::new(store, 1, false, 3, 10);
+    a.refresh_playlists();
+    a.tab = Tab::Playlists;
+    a.playlists_state.select(Some(0));
+
+    let before = render(&mut a, 100, 24);
+    assert!(before.contains("Alpha"), "precondition: both rows drawn");
+
+    a.on_key(key(KeyCode::Char('x')));
+    a.on_key(key(KeyCode::Char('y')));
+
+    // Only the panel rows: line 23 is the footer, which legitimately says
+    // "Deleted playlist Alpha".
+    let after = render(&mut a, 100, 24);
+    let panel: Vec<&String> = after.lines.iter().take(22).collect();
+    let gone = panel.iter().any(|l| l.contains("Alpha"));
+    assert!(!gone, "the deleted row is still drawn:\n{}", after.dump());
+    assert!(
+        after.contains("Beta"),
+        "the survivor must stay:\n{}",
+        after.dump()
+    );
+}
+
+/// Deleting the playlist that is playing, or the one being browsed, takes both
+/// pieces of state down with it; neither may leave a ghost row behind.
+#[test]
+fn deleting_the_active_or_browsed_playlist_refreshes_the_panel() {
+    let build = |tag: &str| {
+        let dir = helpers::fixture(tag);
+        let store = music_player::storage::Store::open_at(dir.join("cfg")).unwrap();
+        for n in ["Alpha", "Beta"] {
+            let mut pl = music_player::playlist::Playlist::new(n);
+            pl.tracks
+                .push(Track::new(std::path::Path::new(&format!("/{n}.mp3"))));
+            store.save(&pl).unwrap();
+        }
+        let mut a = App::new(store, 1, false, 3, 10);
+        a.refresh_playlists();
+        a.tab = Tab::Playlists;
+        a
+    };
+
+    // Deleting the playlist that is currently loaded.
+    let mut a = build("delete-active");
+    a.active = "Alpha".into();
+    a.playlist = a.store.load("Alpha").unwrap();
+    a.queue.set_len(a.playlist.len());
+    a.delete_playlist("Alpha");
+    let s = render(&mut a, 100, 24);
+    let rows: Vec<&String> = s.lines.iter().take(22).collect();
+    assert!(
+        !rows.iter().any(|l| l.contains("Alpha")),
+        "ghost row after deleting the active playlist:\n{}",
+        s.dump()
+    );
+
+    // Deleting the playlist currently being browsed.
+    let mut b = build("delete-browsed");
+    b.browse_playlist("Alpha");
+    b.tab = Tab::Playlists;
+    b.delete_playlist("Alpha");
+    let s = render(&mut b, 100, 24);
+    let rows: Vec<&String> = s.lines.iter().take(22).collect();
+    assert!(
+        !rows.iter().any(|l| l.contains("Alpha")),
+        "ghost row after deleting the browsed playlist:\n{}",
+        s.dump()
+    );
+}
+
+/// A scrolled list keeps its offset between frames (`playlist_offset`). Deleting
+/// a row must not leave the view pointing past the end of the shrunken list.
+#[test]
+fn deleting_from_a_scrolled_playlist_list_refreshes_the_panel() {
+    let dir = helpers::fixture("delete-scrolled");
+    let store = music_player::storage::Store::open_at(dir.join("cfg")).unwrap();
+    for n in ["a1", "a2", "a3", "a4", "a5", "a6"] {
+        store
+            .save(&music_player::playlist::Playlist::new(n))
+            .unwrap();
+    }
+    let mut a = App::new(store, 1, false, 3, 6);
+    a.refresh_playlists();
+    a.tab = Tab::Playlists;
+    // Scroll to the bottom so the offset is well past zero.
+    a.playlists_state.select(Some(5));
+    let scrolled = render(&mut a, 100, 10);
+    assert!(
+        a.playlist_offset > 0,
+        "setup should have scrolled: {}",
+        scrolled.dump()
+    );
+
+    a.delete_playlist("a3");
+
+    let after = render(&mut a, 100, 10);
+    let rows: Vec<&String> = after.lines.iter().take(8).collect();
+    assert!(
+        !rows.iter().any(|l| l.contains("a3")),
+        "ghost row after deleting from a scrolled list:\n{}",
+        after.dump()
+    );
+    // The panel is scrolled, so only the tail of the five is on screen.
+    assert!(
+        after.contains("playlists (5)"),
+        "the count should drop:\n{}",
+        after.dump()
+    );
+    assert!(
+        after.contains("a4") && after.contains("a6"),
+        "the neighbours stay:\n{}",
+        after.dump()
+    );
+}
+
+/// Removing a track must also update the track count the Playlists panel shows
+/// for that playlist, not just the row itself.
+#[test]
+fn removing_a_track_updates_the_count_in_the_panel() {
+    let dir = helpers::fixture("remove-track-count");
+    let store = music_player::storage::Store::open_at(dir.join("cfg")).unwrap();
+    let mut pl = music_player::playlist::Playlist::new("Mix");
+    for i in 0..3 {
+        pl.tracks
+            .push(Track::new(std::path::Path::new(&format!("/t{i}.mp3"))));
+    }
+    store.save(&pl).unwrap();
+
+    let mut a = App::new(store, 1, false, 3, 10);
+    a.refresh_playlists();
+    a.active = "Mix".into();
+    a.playlist = a.store.load("Mix").unwrap();
+    a.queue.set_len(a.playlist.len());
+    a.rebuild_rows();
+    a.tab = Tab::Playlists;
+
+    let before = render(&mut a, 100, 24);
+    assert!(
+        before.contains("   3 track(s)"),
+        "precondition:\n{}",
+        before.dump()
+    );
+
+    a.tab = Tab::Tracks;
+    a.track_state.select(Some(1));
+    a.remove_track(1, true);
+
+    a.tab = Tab::Playlists;
+    let after = render(&mut a, 100, 24);
+    assert!(
+        after.contains("   2 track(s)"),
+        "the panel still shows the old count:\n{}",
+        after.dump()
+    );
+}

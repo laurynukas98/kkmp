@@ -29,6 +29,9 @@ pub struct Track {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist: Option<String>,
+    /// Album artist from the tags; shown only when `artist` is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub albumartist: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
     /// Tag year, kept as written in the file ("1994", "1994-05", ...).
@@ -110,6 +113,7 @@ impl Track {
         self.artist
             .clone()
             .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.albumartist.clone().filter(|s| !s.trim().is_empty()))
             .unwrap_or_else(|| String::from("Unknown artist"))
     }
 
@@ -124,5 +128,62 @@ impl Track {
             Some(e) => format!("{}::{}", self.path.to_string_lossy(), e).to_lowercase(),
             None => self.path.to_string_lossy().to_lowercase(),
         }
+    }
+}
+
+/// The slice of a shared album image a pseudo-track owns. The image keeps
+/// going after `end_ms`; the pseudo-track stops there, and rodio's Finished
+/// event then advances the queue on time instead of at the image's end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSpan {
+    pub start_ms: u64,
+    pub end_ms: Option<u64>,
+}
+
+/// Identifies one playable unit: a file on disk, a named entry inside a
+/// zip/rar archive, and the image slice when the track is a cue-sheet
+/// pseudo-track of a shared image. Playback, dedupe and the desktop remote
+/// all speak this one type, so identity cannot drift between them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackRef {
+    pub path: PathBuf,
+    pub entry: Option<String>,
+    pub span: Option<ImageSpan>,
+}
+
+impl Track {
+    /// The playback identity of this track.
+    pub fn track_ref(&self) -> TrackRef {
+        TrackRef {
+            path: self.path.clone(),
+            entry: self.entry.clone(),
+            span: self.start_offset_ms.map(|off| ImageSpan {
+                start_ms: off,
+                end_ms: self.duration_ms.map(|d| off + d),
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Track;
+
+    #[test]
+    fn albumartist_shows_when_artist_is_missing() {
+        let mut t = Track::new("/m/a.flac");
+        assert_eq!(t.display_artist(), "Unknown artist");
+        t.albumartist = Some("Various".into());
+        assert_eq!(t.display_artist(), "Various");
+        t.artist = Some("Real".into());
+        assert_eq!(t.display_artist(), "Real");
+    }
+
+    #[test]
+    fn blank_artist_falls_through_to_albumartist() {
+        let mut t = Track::new("/m/a.flac");
+        t.artist = Some("   ".into());
+        t.albumartist = Some("Various".into());
+        assert_eq!(t.display_artist(), "Various");
     }
 }

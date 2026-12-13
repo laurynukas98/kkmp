@@ -31,6 +31,8 @@ use crate::ui::{Hit, HitMap};
 const UNSAVED_GUIDE: &str = "unsaved playlist changes - press :save first, or :quit --force";
 /// Shown when an action needs a selection and there is none.
 const NO_TRACK: &str = "no track selected";
+/// Same, for the Playlists tab.
+const NO_PLAYLIST: &str = "no playlist selected";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -66,7 +68,7 @@ pub enum Focus {
     SeekBar,
 }
 
-/// Which level of the track context menu is open.
+/// Which level of the context menu is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKind {
     /// "Remove from playlist" / "Add to playlist ›".
@@ -75,6 +77,25 @@ pub enum MenuKind {
     AddTo,
     /// Show / hide a table column; opened by right-clicking the header.
     Cols,
+    /// Actions on a saved playlist; opened by right-clicking a Playlists row.
+    Playlist,
+}
+
+/// The row a context menu was opened over.
+///
+/// Naming the target is what keeps a menu from acting on a different list
+/// than the one under the pointer: an index alone does not say *which* list
+/// it indexes, and the Tracks tab's rows are not its tracks whenever a
+/// filter is narrowing them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuTarget {
+    /// A track row: its index in the playlist it came from, and whether that
+    /// playlist is the one playing (`false` for a browsed copy).
+    Track { index: usize, live: bool },
+    /// A row of the Playlists tab: its index into `playlist_names`.
+    Playlist(usize),
+    /// The table header. The column menu has no row behind it to act on.
+    Header,
 }
 
 /// One table column that can be hidden or shown from the header menu, in
@@ -169,16 +190,14 @@ impl Cols {
     }
 }
 
-/// The open track context menu: right-click a track row or press `m`.
+/// The open context menu: right-click a row or press `m`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Menu {
     pub kind: MenuKind,
     /// Cursor within the entries of the current level.
     pub sel: usize,
-    /// Playlist index of the track the menu belongs to.
-    pub track: usize,
-    /// False when the track belongs to a browsed (non-live) copy.
-    pub live: bool,
+    /// The row the menu belongs to.
+    pub target: MenuTarget,
     /// Screen position the popup anchors to (below and right of the row,
     /// clamped to the screen while drawing).
     pub at: (u16, u16),
@@ -415,7 +434,7 @@ impl App {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let next = pending.lock().unwrap().pop();
+                let next = pending.lock().unwrap_or_else(|e| e.into_inner()).pop();
                 let Some((rep, members)) = next else { break };
                 let info = scanner::probe_track(&tracks[rep]);
                 for j in members {
@@ -454,7 +473,7 @@ impl App {
                     Ok(ProbeMsg::Hit(i, info)) => {
                         q.cursor += 1;
                         if let Some(t) = self.visible_mut().tracks.get_mut(i) {
-                            if apply_probe_info(t, &info) {
+                            if scanner::apply_probe_info(t, &info) {
                                 q.updated += 1;
                             }
                         }
@@ -762,42 +781,6 @@ enum ProbeMsg {
 struct ProbePass {
     stop: Arc<AtomicBool>,
     rx: mpsc::Receiver<ProbeMsg>,
-}
-
-/// Fill the gaps a probe found; true when something changed.
-fn apply_probe_info(t: &mut Track, info: &scanner::ProbeInfo) -> bool {
-    let mut touched = false;
-    if let Some(off) = t.start_offset_ms {
-        // Only the last pseudo-track lacks a length: the image's probed
-        // duration is the album's, and this track's is what remains after
-        // its start offset. Deltas from the sheet stay authoritative.
-        if t.duration_ms.is_none() {
-            if let Some(dur) = info.duration {
-                t.set_duration(Some(dur.saturating_sub(Duration::from_millis(off))));
-                touched = true;
-            }
-        }
-    } else if t.duration_ms.is_none() && info.duration.is_some() {
-        t.set_duration(info.duration);
-        touched = true;
-    }
-    if t.title.is_none() {
-        t.title = info.title.clone();
-        touched = true;
-    }
-    if t.artist.is_none() {
-        t.artist = info.artist.clone();
-        touched = true;
-    }
-    if t.album.is_none() {
-        t.album = info.album.clone();
-        touched = true;
-    }
-    if t.year.is_none() {
-        t.year = info.year.clone();
-        touched = true;
-    }
-    touched
 }
 
 /// Startup work handed from main.rs to run_tui, so the folder scan can run

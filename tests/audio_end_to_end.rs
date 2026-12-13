@@ -17,6 +17,7 @@
 use std::time::{Duration, Instant};
 
 use music_player::audio::{Audio, Event};
+use music_player::track::{ImageSpan, TrackRef};
 
 mod helpers;
 use helpers::{fixture, write_wav};
@@ -30,7 +31,11 @@ fn playback_of_a_real_file_reports_progress_and_finish() {
 
     let audio = Audio::open();
     audio.set_volume(0.05);
-    audio.play(wav.clone(), None, None);
+    audio.play(TrackRef {
+        path: wav.clone(),
+        entry: None,
+        span: None,
+    });
     if audio.simulated {
         // No sound card here: teach the simulated transport how long the track
         // is so it can end like a real one.
@@ -86,11 +91,19 @@ fn decoding_a_non_audio_file_reports_failure_instead_of_hanging() {
     if audio.simulated {
         // The simulated transport does not decode anything, so there is nothing
         // to assert beyond "it does not block".
-        audio.play(bogus, None, None);
+        audio.play(TrackRef {
+            path: bogus,
+            entry: None,
+            span: None,
+        });
         std::thread::sleep(Duration::from_millis(100));
         return;
     }
-    audio.play(bogus.clone(), None, None);
+    audio.play(TrackRef {
+        path: bogus.clone(),
+        entry: None,
+        span: None,
+    });
     let start = Instant::now();
     let mut failed = false;
     while start.elapsed() < Duration::from_secs(5) {
@@ -126,7 +139,11 @@ fn seeking_through_the_worker_moves_the_real_playback_head() {
         return;
     }
     audio.set_volume(0.05);
-    audio.play(wav.clone(), None, None);
+    audio.play(TrackRef {
+        path: wav.clone(),
+        entry: None,
+        span: None,
+    });
     let started = helpers::wait_for(
         || audio.position() >= Duration::from_millis(300),
         Duration::from_secs(5),
@@ -178,7 +195,11 @@ fn pause_and_resume_keep_the_position() {
 
     let audio = Audio::open();
     audio.set_volume(0.05);
-    audio.play(wav.clone(), None, None);
+    audio.play(TrackRef {
+        path: wav.clone(),
+        entry: None,
+        span: None,
+    });
     if audio.simulated {
         audio.set_sim_duration(Some(Duration::from_secs(3)));
     }
@@ -244,7 +265,11 @@ fn a_real_device_reaches_the_end_on_its_own() {
     // event has to come from the decoder running dry, which is exactly what the
     // simulated transport only pretends to do.
     audio.set_volume(0.05);
-    audio.play(wav, None, None);
+    audio.play(TrackRef {
+        path: wav,
+        entry: None,
+        span: None,
+    });
 
     let heard = helpers::wait_for(
         || audio.position() >= Duration::from_millis(500),
@@ -298,13 +323,21 @@ fn stop_then_immediate_play_keeps_the_playing_index() {
     // does stop() -> (some milliseconds of UI work) -> play(), so let the
     // worker see the stop on its own before the new play arrives - that is
     // the window where a worker-side index clear used to land late.
-    audio.play(wav.clone(), None, None);
+    audio.play(TrackRef {
+        path: wav.clone(),
+        entry: None,
+        span: None,
+    });
     std::thread::sleep(Duration::from_millis(150));
     audio.set_playing_index(0);
     audio.stop();
     audio.set_playing_index(0);
     std::thread::sleep(Duration::from_millis(150));
-    audio.play(wav.clone(), None, None);
+    audio.play(TrackRef {
+        path: wav.clone(),
+        entry: None,
+        span: None,
+    });
 
     // The worker needs a few ticks to see the Stop, run its flush, and start
     // the new track. Whatever it does in between, the index must survive.
@@ -345,14 +378,14 @@ fn a_cue_pseudo_track_stops_at_its_span_end_not_the_image_end() {
         return; // wall-clock transport: nothing decodes, nothing to prove
     }
     audio.set_volume(0.05);
-    audio.play(
-        wav.clone(),
-        None,
-        Some(music_player::audio::ImageSpan {
+    audio.play(TrackRef {
+        path: wav.clone(),
+        entry: None,
+        span: Some(ImageSpan {
             start_ms: 2_000,
             end_ms: Some(4_000),
         }),
-    );
+    });
 
     let start = Instant::now();
     let mut max_pos = Duration::ZERO;

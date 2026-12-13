@@ -138,29 +138,47 @@ impl App {
     /// with no file yet (a fresh scan, not named with :save / --new) keeps
     /// the unsaved marker until the user gives it one.
     pub(crate) fn persist_current(&mut self) {
-        let (pl, name) = if self.browsing() {
-            match self.browse.clone() {
-                Some(b) => {
-                    let name = b.name.clone();
-                    (b, name)
-                }
-                None => return,
+        if self.browsing() {
+            if let Some(b) = self.browse.clone() {
+                let name = b.name.clone();
+                self.persist(&b, &name);
             }
         } else {
-            (self.playlist.clone(), self.active.clone())
-        };
-        if name.is_empty() || !self.store.exists(&name) {
+            let pl = self.playlist.clone();
+            let name = self.active.clone();
+            self.persist(&pl, &name);
+        }
+    }
+
+    /// Persist whichever list an edit actually touched. `live` picks the live
+    /// playback context, false picks the list on screen. Browsing and editing
+    /// are independent: the Now Playing tab always shows the live playlist,
+    /// so editing from there while a browsed copy is open has to save the
+    /// live one - persisting "whatever is open" would drop the edit and
+    /// rewrite an unrelated file.
+    pub(crate) fn persist_edited(&mut self, live: bool) {
+        if live {
+            let pl = self.playlist.clone();
+            let name = self.active.clone();
+            self.persist(&pl, &name);
+        } else {
+            self.persist_current();
+        }
+    }
+
+    fn persist(&mut self, pl: &Playlist, name: &str) {
+        if name.is_empty() || !self.store.exists(name) {
             // Nothing on disk to update yet.
             self.dirty = true;
             return;
         }
-        if let Err(e) = self.store.save(&pl) {
+        if let Err(e) = self.store.save(pl) {
             self.error = Some(e.to_string());
             return;
         }
         // Keep the Playlists tab's cached counts and durations in step with
         // the file we just wrote.
-        self.refresh_meta(&name, &pl);
+        self.refresh_meta(name, pl);
     }
 
     /// Update one playlist's cached (count, duration) in place, without
@@ -199,7 +217,7 @@ impl App {
                     if let Some(i) = self.playlist_names.iter().position(|n| *n == pl.name) {
                         self.playlists_state.select(Some(i));
                     }
-                    self.status = format!("Saved {} tracks to {}", pl.len(), path.display());
+                    self.status = saved_status(pl.len(), &path);
                 }
                 Err(e) => self.error = Some(e.to_string()),
             }
@@ -233,7 +251,7 @@ impl App {
                 if let Some(i) = self.playlist_names.iter().position(|n| n == &name) {
                     self.playlists_state.select(Some(i));
                 }
-                self.status = format!("Saved {} tracks to {}", self.playlist.len(), path.display());
+                self.status = saved_status(self.playlist.len(), &path);
             }
             Err(e) => self.error = Some(e.to_string()),
         }
@@ -438,24 +456,59 @@ impl App {
             .collect()
     }
 
-    /// `m`: open the context menu for the selected track of the current tab.
+    /// `m`: open the context menu for the selected row of the current tab.
     pub fn open_menu_for_selection(&mut self) {
-        let (track, live, hit) = match self.tab {
-            Tab::Playlists => return,
+        let (target, kind, hit) = match self.tab {
+            Tab::Playlists => match self.playlists_state.selected() {
+                Some(i) => (
+                    MenuTarget::Playlist(i),
+                    MenuKind::Playlist,
+                    Hit::PlaylistRow(i),
+                ),
+                None => {
+                    self.error = Some(NO_PLAYLIST.into());
+                    return;
+                }
+            },
             Tab::NowPlaying => match self.now_state.selected() {
-                Some(i) => (i, true, Hit::NowRow(i)),
+                Some(i) => (
+                    MenuTarget::Track {
+                        index: i,
+                        live: true,
+                    },
+                    MenuKind::Root,
+                    Hit::NowRow(i),
+                ),
                 None => {
                     self.error = Some(NO_TRACK.into());
                     return;
                 }
             },
-            Tab::Tracks => match self.selected_track() {
-                Some(i) => (i, !self.browsing(), Hit::TrackRow(i)),
-                None => {
-                    self.error = Some(NO_TRACK.into());
-                    return;
+            Tab::Tracks => {
+                // The rect belongs to the row; the menu needs the track
+                // behind it, which a filter may have moved.
+                let row = match self.track_state.selected() {
+                    Some(r) => r,
+                    None => {
+                        self.error = Some(NO_TRACK.into());
+                        return;
+                    }
+                };
+                match self.rows.get(row).copied() {
+                    Some(index) => (
+                        MenuTarget::Track {
+                            index,
+                            live: !self.browsing(),
+                        },
+                        MenuKind::Root,
+                        Hit::TrackRow(row),
+                    ),
+                    None => {
+                        self.error = Some(NO_TRACK.into());
+                        return;
+                    }
                 }
-            },
+            }
         };
         // Anchor just under the row the menu belongs to; the popup is clamped
         // to the screen while drawing. Without a known rect (no draw yet),
@@ -474,15 +527,14 @@ impl App {
             })
             .unwrap_or((self.screen.width / 4, self.screen.height / 3));
         self.menu = Some(Menu {
-            kind: MenuKind::Root,
+            kind,
             sel: 0,
-            track,
-            live,
+            target,
             at,
         });
     }
 
-    /// Right button press: open the menu on a track row, activate a menu
+    /// Right button press: open the menu on a row, activate a menu
     /// entry, or close whatever is open.
     pub(crate) fn on_right_click(&mut self, x: u16, y: u16) -> bool {
         if self.menu.is_some() {
@@ -493,13 +545,20 @@ impl App {
             return true;
         }
         match self.hits.at(x, y).map(|(_, h)| h) {
-            Some(Hit::TrackRow(p)) => {
-                self.track_state.select(Some(p));
+            Some(Hit::TrackRow(row)) => {
+                self.track_state.select(Some(row));
+                // The click carries a *row* of whatever the filter shows, so
+                // translate it before the menu can act on it.
+                let Some(index) = self.rows.get(row).copied() else {
+                    return true;
+                };
                 self.menu = Some(Menu {
                     kind: MenuKind::Root,
                     sel: 0,
-                    track: p,
-                    live: !self.browsing(),
+                    target: MenuTarget::Track {
+                        index,
+                        live: !self.browsing(),
+                    },
                     at: (x, y.saturating_add(1)),
                 });
                 true
@@ -509,8 +568,20 @@ impl App {
                 self.menu = Some(Menu {
                     kind: MenuKind::Root,
                     sel: 0,
-                    track: p,
-                    live: true,
+                    target: MenuTarget::Track {
+                        index: p,
+                        live: true,
+                    },
+                    at: (x, y.saturating_add(1)),
+                });
+                true
+            }
+            Some(Hit::PlaylistRow(p)) => {
+                self.playlists_state.select(Some(p));
+                self.menu = Some(Menu {
+                    kind: MenuKind::Playlist,
+                    sel: 0,
+                    target: MenuTarget::Playlist(p),
                     at: (x, y.saturating_add(1)),
                 });
                 true
@@ -519,8 +590,7 @@ impl App {
                 self.menu = Some(Menu {
                     kind: MenuKind::Cols,
                     sel: 0,
-                    track: 0,
-                    live: false,
+                    target: MenuTarget::Header,
                     at: (x, y.saturating_add(1)),
                 });
                 true
@@ -538,14 +608,18 @@ impl App {
             }) => 2,
             Some(Menu {
                 kind: MenuKind::AddTo,
-                live,
+                target: MenuTarget::Track { live, .. },
                 ..
             }) => self.add_to_candidates(live).len().max(1),
+            Some(Menu {
+                kind: MenuKind::Playlist,
+                ..
+            }) => 1,
             Some(Menu {
                 kind: MenuKind::Cols,
                 ..
             }) => Col::ALL.len(),
-            None => 0,
+            _ => 0,
         }
     }
 
@@ -562,26 +636,45 @@ impl App {
                     self.cols.toggle(*c);
                 }
             }
-            MenuKind::Root => match sel {
-                0 => {
-                    self.menu = None;
-                    self.remove_track(menu.track, menu.live);
-                }
-                _ => {
-                    if self.add_to_candidates(menu.live).is_empty() {
-                        self.status = "no other playlists yet - :new <name>".into();
-                    } else {
-                        let m = self.menu.as_mut().expect("menu open");
-                        m.kind = MenuKind::AddTo;
-                        m.sel = 0;
+            MenuKind::Playlist => {
+                // Deleting a playlist is irreversible, so hand the choice to
+                // the same "press y to confirm" guard the `x` key uses.
+                if let MenuTarget::Playlist(i) = menu.target {
+                    if let Some(name) = self.playlist_names.get(i).cloned() {
+                        self.menu = None;
+                        self.confirm_remove = Some(i);
+                        self.status = format!("Delete playlist {name}? press y to confirm");
                     }
                 }
-            },
+            }
+            MenuKind::Root => {
+                let MenuTarget::Track { index, live } = menu.target else {
+                    return;
+                };
+                match sel {
+                    0 => {
+                        self.menu = None;
+                        self.remove_track(index, live);
+                    }
+                    _ => {
+                        if self.add_to_candidates(live).is_empty() {
+                            self.status = "no other playlists yet - :new <name>".into();
+                        } else {
+                            let m = self.menu.as_mut().expect("menu open");
+                            m.kind = MenuKind::AddTo;
+                            m.sel = 0;
+                        }
+                    }
+                }
+            }
             MenuKind::AddTo => {
-                let names = self.add_to_candidates(menu.live);
+                let MenuTarget::Track { index, live } = menu.target else {
+                    return;
+                };
+                let names = self.add_to_candidates(live);
                 if let Some(name) = names.get(sel).cloned() {
                     self.menu = None;
-                    self.copy_track_to(menu.track, menu.live, &name);
+                    self.copy_track_to(index, live, &name);
                 }
             }
         }
@@ -653,7 +746,7 @@ impl App {
                 if let Some(i) = self.playlist_names.iter().position(|n| n == &name) {
                     self.playlists_state.select(Some(i));
                 }
-                self.status = format!("Saved {count} tracks to {}", path.display());
+                self.status = saved_status(count, &path);
             }
             Err(e) => self.error = Some(e.to_string()),
         }
@@ -687,7 +780,7 @@ impl App {
         if live {
             self.queue.note_removed(index);
         }
-        self.persist_current();
+        self.persist_edited(live);
         self.rebuild_rows();
         if is_playing {
             // Editing away the track that is playing must not leave the audio
@@ -749,7 +842,7 @@ impl App {
         if live {
             self.queue.note_swapped(idx, to);
         }
-        self.persist_current();
+        self.persist_edited(live);
         self.status = if delta < 0 {
             "Moved up".to_string()
         } else {
@@ -759,15 +852,29 @@ impl App {
 
     pub fn sort_current(&mut self) {
         let live = !self.browsing();
-        let playing = if live { self.current_index() } else { None };
+        // Remember *which* track is playing, not where it sits: sorting moves
+        // it, and jumping back to the old index would play a stranger.
+        let playing = if live {
+            self.current_track()
+                .map(|t| (t.path.clone(), t.entry.clone()))
+        } else {
+            None
+        };
         self.visible_mut().sort_tracks();
-        self.persist_current();
+        self.persist_edited(live);
         if live {
-            // The indices moved, so rebuild the order and jump back to the
-            // track that was playing.
+            // The indices moved, so rebuild the order and find the playing
+            // track again at its new position.
             self.queue.set_len(self.playlist.len());
-            if let Some(p) = playing {
-                self.queue.jump_to(p);
+            if let Some((path, entry)) = playing {
+                if let Some(p) = self
+                    .playlist
+                    .tracks
+                    .iter()
+                    .position(|t| t.path == path && t.entry == entry)
+                {
+                    self.queue.jump_to(p);
+                }
             }
         }
         self.rebuild_rows();
@@ -792,4 +899,10 @@ impl App {
         self.rebuild_rows();
         self.status = "Cleared all tracks".into();
     }
+}
+
+/// "Saved N track(s) to …" — one track is not "tracks".
+fn saved_status(count: usize, path: &std::path::Path) -> String {
+    let noun = if count == 1 { "track" } else { "tracks" };
+    format!("Saved {count} {noun} to {}", path.display())
 }

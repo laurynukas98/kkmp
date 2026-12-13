@@ -47,6 +47,9 @@ pub struct Status {
     pub artist: String,
     pub album: String,
     pub path: PathBuf,
+    /// The MPRIS track id of the playing track, so cue-sheet pseudo-tracks
+    /// of one image do not collide.
+    pub id: String,
     pub length_us: u64,
     pub pos_us: u64,
     /// 0.0 to 1.0, as MPRIS wants it.
@@ -128,13 +131,13 @@ pub fn start() -> std::io::Result<Mpris> {
 
 /// The track id for a track, which has to be a valid object path: archive
 /// entries and cue slices hash into one together with the file.
-pub fn track_id(path: &Path, entry: Option<&str>, offset_ms: Option<u64>) -> String {
-    let mut src = path.to_string_lossy().into_owned();
-    if let Some(e) = entry {
+pub fn track_id(t: &crate::track::TrackRef) -> String {
+    let mut src = t.path.to_string_lossy().into_owned();
+    if let Some(e) = &t.entry {
         src.push('#');
         src.push_str(e);
     }
-    if let Some(o) = offset_ms {
+    if let Some(o) = t.span.as_ref().map(|s| s.start_ms) {
         src.push('+');
         src.push_str(&o.to_string());
     }
@@ -161,7 +164,7 @@ pub fn file_uri(path: &Path) -> String {
 /// Linux only: the D-Bus side of everything above.
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{file_uri, track_id, Remote, Status, PATH};
+    use super::{file_uri, Remote, Status, PATH};
     use std::collections::HashMap;
 
     use std::sync::mpsc::Sender;
@@ -355,7 +358,7 @@ mod linux {
         /// not the one playing, as it says to.
         fn set_position(&self, track: ObjectPath<'_>, position_us: i64) {
             let status = self.status();
-            let id = track_id(&status.path, None, None);
+            let id = status.id.clone();
             if track.as_str() == id && position_us >= 0 {
                 self.send(Remote::SetPosition(position_us));
             }
@@ -372,7 +375,7 @@ mod linux {
         fn metadata(&self) -> HashMap<String, OwnedValue> {
             let s = self.status();
             let mut meta = HashMap::new();
-            if let Ok(path) = ObjectPath::try_from(track_id(&s.path, None, None)) {
+            if let Ok(path) = ObjectPath::try_from(s.id.as_str()) {
                 if let Ok(v) = OwnedValue::try_from(Value::from(path)) {
                     meta.insert("mpris:trackid".into(), v);
                 }
@@ -492,27 +495,27 @@ mod tests {
 
     #[test]
     fn track_ids_are_valid_object_paths() {
-        let id = track_id(
-            Path::new("/home/me/a b/c.flac"),
-            Some("in.zip#x"),
-            Some(12000),
-        );
+        let tr = crate::track::TrackRef {
+            path: "/home/me/a b/c.flac".into(),
+            entry: Some("in.zip#x".into()),
+            span: Some(crate::track::ImageSpan {
+                start_ms: 12000,
+                end_ms: None,
+            }),
+        };
+        let id = track_id(&tr);
         assert!(id.starts_with("/org/mpris/kkmp/track/"));
         assert!(id[1..]
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '/'));
-        // Same inputs, same id; different cue slice, different id.
-        assert_eq!(
-            id,
-            track_id(
-                Path::new("/home/me/a b/c.flac"),
-                Some("in.zip#x"),
-                Some(12000)
-            )
-        );
+        // Same identity, same id; different cue slice, different id.
+        assert_eq!(id, track_id(&tr.clone()));
         assert_ne!(
             id,
-            track_id(Path::new("/home/me/a b/c.flac"), Some("in.zip#x"), None)
+            track_id(&crate::track::TrackRef {
+                span: None,
+                ..tr.clone()
+            })
         );
     }
 
