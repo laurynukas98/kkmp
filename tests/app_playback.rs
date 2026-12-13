@@ -1107,7 +1107,7 @@ fn escape_respects_the_unsaved_changes_guard() {
 
 // ------------------------------------------------------------------ context menu
 
-use music_player::app::MenuKind;
+use music_player::app::{MenuKind, MenuTarget};
 
 #[test]
 fn m_opens_the_menu_and_remove_deletes_the_track() {
@@ -1116,8 +1116,13 @@ fn m_opens_the_menu_and_remove_deletes_the_track() {
     a.on_key(key(KeyCode::Char('m')));
     let m = a.menu.as_ref().expect("menu open");
     assert_eq!(m.kind, MenuKind::Root);
-    assert_eq!(m.track, 0);
-    assert!(m.live);
+    assert_eq!(
+        m.target,
+        MenuTarget::Track {
+            index: 0,
+            live: true
+        }
+    );
     a.on_key(key(KeyCode::Enter)); // "Remove from playlist"
     assert!(a.menu.is_none());
     assert_eq!(a.playlist.len(), 2);
@@ -1179,7 +1184,14 @@ fn right_click_opens_and_the_mouse_can_use_the_menu() {
         .menu
         .as_ref()
         .expect("right-click on a row opens the menu");
-    assert_eq!(m.track, 1, "the clicked row, not the old selection");
+    assert_eq!(
+        m.target,
+        MenuTarget::Track {
+            index: 1,
+            live: true
+        },
+        "the clicked row, not the old selection"
+    );
     assert_eq!(a.track_state.selected(), Some(1));
 
     // A redraw registers the popup's hit rects; clicking its first entry
@@ -1797,7 +1809,11 @@ fn right_click_under_a_filter_targets_the_visible_track() {
     a.on_mouse(right_click(x, y));
     let m = a.menu.as_ref().expect("the menu opened");
     assert_eq!(
-        m.track, 3,
+        m.target,
+        MenuTarget::Track {
+            index: 3,
+            live: true
+        },
         "the menu belongs to the visible track, not to row 0"
     );
 
@@ -1882,4 +1898,110 @@ fn right_click_under_a_filter_copies_the_browsed_track() {
         "foxtrot",
         "the browsed track under the pointer was copied"
     );
+}
+
+// ------------------------------------------------------- playlist context menu
+
+/// Two saved playlists, so a menu has something to act on and something to
+/// prove it left alone.
+fn two_playlists(name: &str) -> App {
+    let dir = fixture(name);
+    let mut a = app_in(&dir, 1);
+    for n in ["Alpha", "Beta"] {
+        a.store
+            .save(&music_player::playlist::Playlist::new(n))
+            .unwrap();
+    }
+    a.refresh_playlists();
+    a.tab = Tab::Playlists;
+    a
+}
+
+#[test]
+fn right_click_a_playlist_and_confirm_deletes_only_that_one() {
+    let mut a = two_playlists("playlist-menu-delete");
+    draw_hits(&mut a);
+
+    let (x, y) = find_hit(&a, |h| matches!(h, Hit::PlaylistRow(0))).expect("a playlist row");
+    assert!(a.on_mouse(right_click(x, y)));
+    let m = a.menu.as_ref().expect("the menu opened");
+    assert_eq!(m.kind, MenuKind::Playlist);
+    assert_eq!(
+        m.target,
+        MenuTarget::Playlist(0),
+        "the row under the pointer"
+    );
+
+    // Deleting is irreversible, so the menu only arms the confirm guard.
+    a.on_key(key(KeyCode::Enter));
+    assert!(a.menu.is_none(), "the menu closes after arming");
+    assert_eq!(a.confirm_remove, Some(0));
+    assert_eq!(
+        a.playlist_names,
+        vec!["Alpha".to_string(), "Beta".to_string()],
+        "nothing is deleted before the confirmation"
+    );
+
+    a.on_key(key(KeyCode::Char('y')));
+    assert_eq!(a.playlist_names, vec!["Beta".to_string()], "Alpha is gone");
+    assert!(
+        a.store.load("Beta").is_ok(),
+        "the other playlist was untouched"
+    );
+    assert!(a.store.load("Alpha").is_err());
+}
+
+#[test]
+fn declining_the_playlist_delete_prompt_changes_nothing() {
+    let mut a = two_playlists("playlist-menu-cancel");
+    draw_hits(&mut a);
+    let (x, y) = find_hit(&a, |h| matches!(h, Hit::PlaylistRow(1))).expect("a playlist row");
+    a.on_mouse(right_click(x, y));
+    a.on_key(key(KeyCode::Enter)); // arm
+    a.on_key(key(KeyCode::Esc)); // back out
+
+    assert_eq!(a.confirm_remove, None);
+    assert_eq!(
+        a.playlist_names,
+        vec!["Alpha".to_string(), "Beta".to_string()]
+    );
+    assert!(a.store.load("Beta").is_ok());
+}
+
+#[test]
+fn the_menu_key_opens_the_delete_menu_on_the_playlists_tab() {
+    // `m` used to be a no-op there; the same key now reaches the same menu.
+    let mut a = two_playlists("playlist-menu-key");
+    a.playlists_state.select(Some(1));
+    a.on_key(key(KeyCode::Char('m')));
+    let m = a.menu.as_ref().expect("m opened the menu");
+    assert_eq!(m.kind, MenuKind::Playlist);
+    assert_eq!(m.target, MenuTarget::Playlist(1));
+
+    // The list holds a single entry, so the cursor cannot walk off it.
+    a.on_key(key(KeyCode::Down));
+    a.on_key(key(KeyCode::Down));
+    assert_eq!(a.menu.as_ref().unwrap().sel, 0, "one entry: delete");
+}
+
+#[test]
+fn deleting_the_playing_playlist_stops_playback() {
+    let mut a = loaded("playlist-menu-playing");
+    a.save_playlist(Some("Now"));
+    a.refresh_playlists();
+    let idx = a
+        .playlist_names
+        .iter()
+        .position(|n| n == "Now")
+        .expect("the saved playlist");
+    a.tab = Tab::Playlists;
+    a.playlists_state.select(Some(idx));
+
+    a.on_key(key(KeyCode::Char('m')));
+    a.on_key(key(KeyCode::Enter)); // arm
+    a.on_key(key(KeyCode::Char('y'))); // confirm
+
+    assert!(!a.playlist_names.contains(&"Now".to_string()));
+    assert_eq!(a.active, "", "the working playlist was cleared");
+    assert!(a.playlist.is_empty());
 }

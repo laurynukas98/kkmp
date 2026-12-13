@@ -29,9 +29,10 @@ pub(crate) fn center_rect(w: u16, h: u16, area: Rect) -> Rect {
     Rect::new(x, y, w, h)
 }
 
-/// The floating track context menu: root (remove / add to) or the playlist
-/// picker submenu. Clamped to the screen, windowed when the list is longer
-/// than fits, with its entries registered as click targets.
+/// The floating context menu: the track root (remove / add to), its playlist
+/// picker submenu, the column toggles, or the playlist actions. Clamped to
+/// the screen, windowed when the list is longer than fits, with its entries
+/// registered as click targets.
 pub(crate) fn draw_context_menu(
     f: &mut Frame,
     app: &App,
@@ -48,12 +49,17 @@ pub(crate) fn draw_context_menu(
             " track ",
         ),
         MenuKind::AddTo => {
-            let mut names = app.add_to_candidates(menu.live);
+            let live = match menu.target {
+                MenuTarget::Track { live, .. } => live,
+                _ => false,
+            };
+            let mut names = app.add_to_candidates(live);
             if names.is_empty() {
                 names.push("(no other playlists)".to_string());
             }
             (names, " add to playlist ")
         }
+        MenuKind::Playlist => (vec!["Delete playlist".to_string()], " playlist "),
         // A tick means the column is on the screen; a blank means it is
         // hidden. Toggling keeps the menu open so the marks update in place.
         MenuKind::Cols => (
@@ -204,7 +210,7 @@ pub(crate) fn help_lines() -> Vec<Line<'static>> {
         ("j / k or up / down", "move selection"),
         (
             "m / right-click",
-            "track menu: remove from playlist, or copy it into another one",
+            "row menu: remove a track, copy it elsewhere, or delete a playlist",
         ),
         ("g / G", "jump to top / bottom"),
         ("1 2 3 or tab", "Playlists / Tracks / Now Playing"),

@@ -438,24 +438,59 @@ impl App {
             .collect()
     }
 
-    /// `m`: open the context menu for the selected track of the current tab.
+    /// `m`: open the context menu for the selected row of the current tab.
     pub fn open_menu_for_selection(&mut self) {
-        let (track, live, hit) = match self.tab {
-            Tab::Playlists => return,
+        let (target, kind, hit) = match self.tab {
+            Tab::Playlists => match self.playlists_state.selected() {
+                Some(i) => (
+                    MenuTarget::Playlist(i),
+                    MenuKind::Playlist,
+                    Hit::PlaylistRow(i),
+                ),
+                None => {
+                    self.error = Some(NO_PLAYLIST.into());
+                    return;
+                }
+            },
             Tab::NowPlaying => match self.now_state.selected() {
-                Some(i) => (i, true, Hit::NowRow(i)),
+                Some(i) => (
+                    MenuTarget::Track {
+                        index: i,
+                        live: true,
+                    },
+                    MenuKind::Root,
+                    Hit::NowRow(i),
+                ),
                 None => {
                     self.error = Some(NO_TRACK.into());
                     return;
                 }
             },
-            Tab::Tracks => match self.selected_track() {
-                Some(i) => (i, !self.browsing(), Hit::TrackRow(i)),
-                None => {
-                    self.error = Some(NO_TRACK.into());
-                    return;
+            Tab::Tracks => {
+                // The rect belongs to the row; the menu needs the track
+                // behind it, which a filter may have moved.
+                let row = match self.track_state.selected() {
+                    Some(r) => r,
+                    None => {
+                        self.error = Some(NO_TRACK.into());
+                        return;
+                    }
+                };
+                match self.rows.get(row).copied() {
+                    Some(index) => (
+                        MenuTarget::Track {
+                            index,
+                            live: !self.browsing(),
+                        },
+                        MenuKind::Root,
+                        Hit::TrackRow(row),
+                    ),
+                    None => {
+                        self.error = Some(NO_TRACK.into());
+                        return;
+                    }
                 }
-            },
+            }
         };
         // Anchor just under the row the menu belongs to; the popup is clamped
         // to the screen while drawing. Without a known rect (no draw yet),
@@ -474,15 +509,14 @@ impl App {
             })
             .unwrap_or((self.screen.width / 4, self.screen.height / 3));
         self.menu = Some(Menu {
-            kind: MenuKind::Root,
+            kind,
             sel: 0,
-            track,
-            live,
+            target,
             at,
         });
     }
 
-    /// Right button press: open the menu on a track row, activate a menu
+    /// Right button press: open the menu on a row, activate a menu
     /// entry, or close whatever is open.
     pub(crate) fn on_right_click(&mut self, x: u16, y: u16) -> bool {
         if self.menu.is_some() {
@@ -495,18 +529,18 @@ impl App {
         match self.hits.at(x, y).map(|(_, h)| h) {
             Some(Hit::TrackRow(row)) => {
                 self.track_state.select(Some(row));
-                // The click carries a *row* of whatever the filter shows;
-                // `Menu.track` is read as an index into the playlist. Without
-                // this translation the menu would act on a different track
-                // whenever a filter is narrowing the list.
-                let Some(track) = self.rows.get(row).copied() else {
+                // The click carries a *row* of whatever the filter shows, so
+                // translate it before the menu can act on it.
+                let Some(index) = self.rows.get(row).copied() else {
                     return true;
                 };
                 self.menu = Some(Menu {
                     kind: MenuKind::Root,
                     sel: 0,
-                    track,
-                    live: !self.browsing(),
+                    target: MenuTarget::Track {
+                        index,
+                        live: !self.browsing(),
+                    },
                     at: (x, y.saturating_add(1)),
                 });
                 true
@@ -516,8 +550,20 @@ impl App {
                 self.menu = Some(Menu {
                     kind: MenuKind::Root,
                     sel: 0,
-                    track: p,
-                    live: true,
+                    target: MenuTarget::Track {
+                        index: p,
+                        live: true,
+                    },
+                    at: (x, y.saturating_add(1)),
+                });
+                true
+            }
+            Some(Hit::PlaylistRow(p)) => {
+                self.playlists_state.select(Some(p));
+                self.menu = Some(Menu {
+                    kind: MenuKind::Playlist,
+                    sel: 0,
+                    target: MenuTarget::Playlist(p),
                     at: (x, y.saturating_add(1)),
                 });
                 true
@@ -526,8 +572,7 @@ impl App {
                 self.menu = Some(Menu {
                     kind: MenuKind::Cols,
                     sel: 0,
-                    track: 0,
-                    live: false,
+                    target: MenuTarget::Header,
                     at: (x, y.saturating_add(1)),
                 });
                 true
@@ -545,14 +590,18 @@ impl App {
             }) => 2,
             Some(Menu {
                 kind: MenuKind::AddTo,
-                live,
+                target: MenuTarget::Track { live, .. },
                 ..
             }) => self.add_to_candidates(live).len().max(1),
+            Some(Menu {
+                kind: MenuKind::Playlist,
+                ..
+            }) => 1,
             Some(Menu {
                 kind: MenuKind::Cols,
                 ..
             }) => Col::ALL.len(),
-            None => 0,
+            _ => 0,
         }
     }
 
@@ -569,26 +618,45 @@ impl App {
                     self.cols.toggle(*c);
                 }
             }
-            MenuKind::Root => match sel {
-                0 => {
-                    self.menu = None;
-                    self.remove_track(menu.track, menu.live);
-                }
-                _ => {
-                    if self.add_to_candidates(menu.live).is_empty() {
-                        self.status = "no other playlists yet - :new <name>".into();
-                    } else {
-                        let m = self.menu.as_mut().expect("menu open");
-                        m.kind = MenuKind::AddTo;
-                        m.sel = 0;
+            MenuKind::Playlist => {
+                // Deleting a playlist is irreversible, so hand the choice to
+                // the same "press y to confirm" guard the `x` key uses.
+                if let MenuTarget::Playlist(i) = menu.target {
+                    if let Some(name) = self.playlist_names.get(i).cloned() {
+                        self.menu = None;
+                        self.confirm_remove = Some(i);
+                        self.status = format!("Delete playlist {name}? press y to confirm");
                     }
                 }
-            },
+            }
+            MenuKind::Root => {
+                let MenuTarget::Track { index, live } = menu.target else {
+                    return;
+                };
+                match sel {
+                    0 => {
+                        self.menu = None;
+                        self.remove_track(index, live);
+                    }
+                    _ => {
+                        if self.add_to_candidates(live).is_empty() {
+                            self.status = "no other playlists yet - :new <name>".into();
+                        } else {
+                            let m = self.menu.as_mut().expect("menu open");
+                            m.kind = MenuKind::AddTo;
+                            m.sel = 0;
+                        }
+                    }
+                }
+            }
             MenuKind::AddTo => {
-                let names = self.add_to_candidates(menu.live);
+                let MenuTarget::Track { index, live } = menu.target else {
+                    return;
+                };
+                let names = self.add_to_candidates(live);
                 if let Some(name) = names.get(sel).cloned() {
                     self.menu = None;
-                    self.copy_track_to(menu.track, menu.live, &name);
+                    self.copy_track_to(index, live, &name);
                 }
             }
         }

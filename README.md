@@ -121,6 +121,7 @@ Press `?` in the app at any time for the full overlay.
 | `+` / `-` | volume |
 | `M` | mute |
 | `m` / right-click a track | track menu: remove it, or copy it into another playlist |
+| right-click a playlist | delete that playlist (asks to confirm) |
 | `v` | show / hide cover art |
 | `j`/`k`, arrows · `g`/`G` | move selection · top / bottom |
 | `1` `2` `3`, `tab` | switch tab |
@@ -132,8 +133,9 @@ Press `?` in the app at any time for the full overlay.
 
 The mouse works too: click to select, double-click to play or open,
 click/drag the progress bar to seek, click tabs and the header's shuffle /
-repeat, wheel scrolls, right-click a track for its context menu and
-right-click the table header for the column menu.
+repeat, wheel scrolls, right-click a track for its context menu, right-click
+a playlist in the Playlists tab to delete it, and right-click the table
+header for the column menu.
 
 ### Columns
 
