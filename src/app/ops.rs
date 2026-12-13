@@ -493,12 +493,19 @@ impl App {
             return true;
         }
         match self.hits.at(x, y).map(|(_, h)| h) {
-            Some(Hit::TrackRow(p)) => {
-                self.track_state.select(Some(p));
+            Some(Hit::TrackRow(row)) => {
+                self.track_state.select(Some(row));
+                // The click carries a *row* of whatever the filter shows;
+                // `Menu.track` is read as an index into the playlist. Without
+                // this translation the menu would act on a different track
+                // whenever a filter is narrowing the list.
+                let Some(track) = self.rows.get(row).copied() else {
+                    return true;
+                };
                 self.menu = Some(Menu {
                     kind: MenuKind::Root,
                     sel: 0,
-                    track: p,
+                    track,
                     live: !self.browsing(),
                     at: (x, y.saturating_add(1)),
                 });

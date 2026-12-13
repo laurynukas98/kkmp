@@ -1757,3 +1757,129 @@ fn saved_status_is_pluralized() {
     two.save_playlist(Some("two"));
     assert!(two.status.contains("Saved 2 tracks to"), "{}", two.status);
 }
+
+// ------------------------------------------------------------------ filter + menu
+
+/// A playlist whose tracks carry distinctive titles, so a filter selects
+/// exactly the rows the test means. The paths stay fake: nothing decodes them.
+fn titled(name: &str, titles: &[&str]) -> App {
+    let dir = fixture(name);
+    let mut a = app_in(&dir, 0);
+    for t in titles {
+        let mut track =
+            music_player::track::Track::new(Path::new(&format!("/fake/{}.mp3", t.to_lowercase())));
+        track.title = Some((*t).to_string());
+        a.playlist.add(track);
+        a.queue.note_added();
+    }
+    a.rebuild_rows();
+    a
+}
+
+#[test]
+fn right_click_under_a_filter_targets_the_visible_track() {
+    // Regression: the context menu stored the *row* index from the click, but
+    // `Menu.track` is read as an index into the playlist. With a filter on the
+    // two differ, so the menu acted on a different track than the one under
+    // the pointer - "add to playlist" quietly copied the wrong song.
+    let mut a = titled("menu-filter", &["alpha", "bravo", "charlie", "delta"]);
+    let dest = music_player::playlist::Playlist::new("Dest");
+    a.store.save(&dest).unwrap();
+    a.refresh_playlists();
+
+    // Only "delta" survives the filter, so it is row 0 but track 3.
+    a.filter = "delta".into();
+    a.rebuild_rows();
+    assert_eq!(a.rows, vec![3], "the filter shows exactly one row");
+
+    draw_hits(&mut a);
+    let (x, y) = find_hit(&a, |h| matches!(h, Hit::TrackRow(0))).expect("a track row");
+    a.on_mouse(right_click(x, y));
+    let m = a.menu.as_ref().expect("the menu opened");
+    assert_eq!(
+        m.track, 3,
+        "the menu belongs to the visible track, not to row 0"
+    );
+
+    // Copy it into "Dest" through the menu.
+    a.on_key(key(KeyCode::Down)); // "Add to playlist  >"
+    a.on_key(key(KeyCode::Enter)); // open the submenu
+    assert_eq!(a.menu.as_ref().unwrap().kind, MenuKind::AddTo);
+    a.on_key(key(KeyCode::Enter)); // the only candidate: "Dest"
+    assert!(a.menu.is_none());
+
+    let pl = a.store.load("Dest").unwrap();
+    assert_eq!(pl.len(), 1);
+    assert_eq!(
+        pl.tracks[0].display_title(),
+        "delta",
+        "the track under the pointer was copied, not the one sharing its row"
+    );
+}
+
+#[test]
+fn right_click_under_a_filter_removes_the_visible_track() {
+    // The same row/track mix-up on the other root entry: removing must take
+    // the track the pointer was on, not the one at that row number.
+    let mut a = titled(
+        "menu-filter-remove",
+        &["alpha", "bravo", "charlie", "delta"],
+    );
+
+    a.filter = "delta".into();
+    a.rebuild_rows();
+    assert_eq!(a.rows, vec![3]);
+
+    draw_hits(&mut a);
+    let (x, y) = find_hit(&a, |h| matches!(h, Hit::TrackRow(0))).expect("a track row");
+    a.on_mouse(right_click(x, y));
+    a.on_key(key(KeyCode::Enter)); // "Remove from playlist"
+
+    let left: Vec<String> = a
+        .playlist
+        .tracks
+        .iter()
+        .map(|t| t.display_title())
+        .collect();
+    assert_eq!(left, vec!["alpha", "bravo", "charlie"], "delta is gone");
+}
+
+#[test]
+fn right_click_under_a_filter_copies_the_browsed_track() {
+    // And the same for a browsed (non-live) copy, where the menu indexes
+    // `browse` rather than the playlist that is playing.
+    let mut a = titled(
+        "menu-filter-browse",
+        &["alpha", "bravo", "charlie", "delta"],
+    );
+    let mut other = music_player::playlist::Playlist::new("Browsed");
+    for t in &["echo", "foxtrot"] {
+        let mut track = music_player::track::Track::new(Path::new(&format!("/fake/{t}.mp3")));
+        track.title = Some((*t).to_string());
+        other.add(track);
+    }
+    a.store.save(&other).unwrap();
+    let dest = music_player::playlist::Playlist::new("Dest");
+    a.store.save(&dest).unwrap();
+    a.refresh_playlists();
+
+    a.browse_playlist("Browsed");
+    a.filter = "foxtrot".into();
+    a.rebuild_rows();
+    assert_eq!(a.rows, vec![1], "one row, browse track 1");
+
+    draw_hits(&mut a);
+    let (x, y) = find_hit(&a, |h| matches!(h, Hit::TrackRow(0))).expect("a track row");
+    a.on_mouse(right_click(x, y));
+    a.on_key(key(KeyCode::Down));
+    a.on_key(key(KeyCode::Enter)); // submenu
+    a.on_key(key(KeyCode::Enter)); // "Dest"
+
+    let pl = a.store.load("Dest").unwrap();
+    assert_eq!(pl.len(), 1);
+    assert_eq!(
+        pl.tracks[0].display_title(),
+        "foxtrot",
+        "the browsed track under the pointer was copied"
+    );
+}
