@@ -2076,3 +2076,45 @@ fn sorting_keeps_the_queue_on_the_playing_track() {
         "sorting must not switch to whatever landed on the old index"
     );
 }
+
+/// The Playlists panel draws from `playlist_meta`, not `playlist_names`. A
+/// delete that rebuilds only the names leaves the dead row on screen.
+#[test]
+fn deleting_a_playlist_refreshes_the_meta_the_panel_draws() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+
+    // Path 1: the context menu.
+    let mut a = two_playlists("meta-menu");
+    draw_hits(&mut a);
+    let (x, y) = find_hit(&a, |h| matches!(h, Hit::PlaylistRow(0))).unwrap();
+    a.on_mouse(right_click(x, y));
+    a.on_key(key(KeyCode::Enter));
+    a.on_key(key(KeyCode::Char('y')));
+    let names: Vec<&str> = a.playlist_meta.iter().map(|(n, _, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["Beta"],
+        "menu delete left the panel stale: {names:?}"
+    );
+
+    // Path 2: `:delete <name>`.
+    let mut b = two_playlists("meta-command");
+    b.run_command(":delete Alpha");
+    b.on_key(key(KeyCode::Char('y')));
+    let names: Vec<&str> = b.playlist_meta.iter().map(|(n, _, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["Beta"],
+        ":delete left the panel stale: {names:?}"
+    );
+
+    // Path 3: the `x` key on the Playlists tab.
+    let mut c = two_playlists("meta-key");
+    c.tab = music_player::app::Tab::Playlists;
+    c.playlists_state.select(Some(0));
+    c.on_key(key(KeyCode::Char('x')));
+    c.on_key(key(KeyCode::Char('y')));
+    let names: Vec<&str> = c.playlist_meta.iter().map(|(n, _, _)| n.as_str()).collect();
+    assert_eq!(names, vec!["Beta"], "`x` left the panel stale: {names:?}");
+}
