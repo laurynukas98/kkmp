@@ -7,16 +7,21 @@ A small VT emulator (just enough for what crossterm emits) rebuilds the grid so
 the checks are about what a user sees, not about bytes on the wire.
 """
 import fcntl
+import functools
+import http.server
 import os
 import select
 import pty
 import re
 import shutil
 import signal
+import socketserver
 import struct
 import sys
 import termios
+import threading
 import time
+import urllib.parse
 
 ROWS, COLS = 30, 110
 
@@ -127,6 +132,39 @@ def wait_for_exit(pid, timeout=8.0):
     return False
 
 
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):  # keep the driver's output clean
+        pass
+
+
+def start_local_stream(folder):
+    """Serve `folder` over plain HTTP on an ephemeral port.
+
+    Returns (server, url) where url points at the first wav in the folder, so
+    frame 6d has a genuinely reachable station to play. Exits loudly when the
+    demo library is missing: a skipped check would hide the very regression
+    the frame exists to catch.
+    """
+    # The demo library is nested and mixes codecs; m4a is deliberately absent
+    # (the decoder bypasses rodio for it). Prefer a name that needs no URL
+    # escaping so the station URL stays readable in the driver's output.
+    candidates = []
+    for root, _dirs, files in os.walk(folder):
+        for f in files:
+            if os.path.splitext(f)[1].lower() in (".wav", ".mp3", ".flac", ".ogg"):
+                candidates.append(os.path.relpath(os.path.join(root, f), folder))
+    if not candidates:
+        print(f"the pty driver needs a playable file in {folder} to play a real stream")
+        sys.exit(1)
+    candidates.sort()
+    wav = next((c for c in candidates if " " not in c), candidates[0])
+    handler = functools.partial(_QuietHandler, directory=folder)
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{port}/{urllib.parse.quote(wav)}"
+
+
 def main():
     binary = os.environ.get("KKMP_BIN", "./target/debug/kkmp")
     folder = os.path.expanduser(os.environ.get("KKMP_FOLDER", "~/Music/kkmp-test"))
@@ -134,6 +172,10 @@ def main():
     # The checks below assert a fresh startup scan; a leftover config dir would
     # restore the previous run's session instead. Every run starts empty.
     shutil.rmtree(config, ignore_errors=True)
+
+    # Frame 6d plays a real stream end-to-end: serve the demo folder over plain
+    # HTTP on an ephemeral port so the station has something reachable to play.
+    stream_server, stream_url = start_local_stream(folder)
 
     pid, fd = pty.fork()
     if pid == 0:
@@ -263,6 +305,27 @@ def main():
     )
     expect("the status says what was added", "(radio)", scr.text())
 
+    # Playing a station that is actually reachable: the worker connects to the
+    # throwaway local server, decodes, and the list marks the row as playing.
+    send([f":add-url {stream_url} Local Stream"])
+    send(["\r"])
+    drain(0.6)
+    send(["G"])
+    send(["o"])
+    drain(1.2)
+    print("\n=== FRAME 6d: playing a real stream ===")
+    # The list row is the only line carrying both the station name and the
+    # artist column, so the playing marker on that line is unambiguous.
+    live_row = next(
+        (ln for ln in scr.lines() if "Local Stream" in ln and "Unknown artist" in ln),
+        "",
+    )
+    CHECKS[0] += 1
+    if "\u25b6" not in live_row:
+        FAILS.append(
+            f"the playing station's row carries the marker (got: {live_row.strip()!r})"
+        )
+
     # `q` must refuse while the playlist has memory-only edits (a plain scan
     # starts dirty; --new saves at startup) and tell the user what to do.
     send(["q"])
@@ -276,6 +339,9 @@ def main():
     send(["\r"])
     drain(1.0)
     exited = wait_for_exit(pid, timeout=8.0)
+    if stream_server is not None:
+        stream_server.shutdown()
+        stream_server.server_close()
     log.close()
     try:
         os.close(fd)
