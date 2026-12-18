@@ -445,11 +445,17 @@ impl<R: Read + Send + Sync> Read for IcyReader<R> {
                     break;
                 }
                 if self.countdown == 0 {
-                    // A metadata block starts here: one size byte, then the
-                    // block itself. Its bytes are usually sitting in `tmp`
+                    // A metadata block starts here: one length byte, then
+                    // the block itself. The byte is not a byte count -- it
+                    // is the block length divided by 16, the unit the
+                    // protocol uses: ffmpeg's libavformat/http.c reads
+                    // `ch * 16` bytes, and every real server measured
+                    // paints its blocks in that unit (a size byte of 3 is
+                    // a 48-byte block: text plus NUL padding to a multiple
+                    // of 16). Its bytes are usually sitting in `tmp`
                     // already; only the tail can span into the next socket
                     // reads, and that tail comes straight from the socket.
-                    let size = tmp[i] as usize;
+                    let size = tmp[i] as usize * 16;
                     i += 1;
                     let mut block = vec![0u8; size];
                     let have = (n - i).min(size);
@@ -804,12 +810,15 @@ mod tests {
 
     #[test]
     fn icy_reader_strips_metadata_and_publishes_it() {
-        // metaint 4: every four audio bytes, one block.
-        let data: Vec<u8> = vec![
-            1, 2, 3, 4, // audio
-            5, b'A', b' ', b'-', b' ', b'B', // size 5: "A - B"
-            5, 6, 7, 8, // audio
-        ];
+        // metaint 4: every four audio bytes, one block. The length byte is
+        // in units of 16 -- "A - B" padded with NULs to sixteen bytes is
+        // announced as 1, exactly the way real servers frame it.
+        let mut block = b"A - B".to_vec();
+        block.resize(16, 0);
+        let mut data: Vec<u8> = vec![1, 2, 3, 4]; // audio
+        data.push(1); // length byte: one 16-byte block
+        data.extend_from_slice(&block);
+        data.extend_from_slice(&[5, 6, 7, 8]); // audio
         let s = sink();
         let mut r = IcyReader::new(Cursor::new(data), 4, s.clone());
         let mut out = Vec::new();
@@ -848,11 +857,12 @@ mod tests {
                 Ok(take)
             }
         }
-        let data: Vec<u8> = vec![
-            1, 2, // audio (metaint 2)
-            7, b'A', b' ', b'-', b' ', b'B', b'!', b'?', // size 7 block "A - B!?"
-            3, 4, // audio
-        ];
+        let mut block = b"A - B!?".to_vec();
+        block.resize(16, 0);
+        let mut data: Vec<u8> = vec![1, 2]; // audio (metaint 2)
+        data.push(1); // length byte: one 16-byte block
+        data.extend_from_slice(&block);
+        data.extend_from_slice(&[3, 4]); // audio
         let s = sink();
         let mut r = IcyReader::new(TwoReads { data, pos: 0 }, 2, s.clone());
         let mut out = Vec::new();
@@ -868,6 +878,23 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_length_byte_means_no_change_and_no_block_bytes() {
+        // Real servers send a length byte of 0 when the metadata has not
+        // changed: no block follows and the audio simply continues.
+        let data: Vec<u8> = vec![
+            1, 2, 3, 4, // audio (metaint 4)
+            0, // no change announced
+            5, 6, 7, 8, // audio continues
+        ];
+        let s = sink();
+        let mut r = IcyReader::new(Cursor::new(data), 4, s.clone());
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        assert_eq!(out, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(s.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn a_mock_icecast_server_delivers_audio_and_metadata() {
         let listener = new_listener();
         let port = listener.local_addr().unwrap().port();
@@ -876,9 +903,12 @@ mod tests {
                 .write_all(b"ICY 200 OK\r\ncontent-type: audio/mpeg\r\nicy-metaint: 16\r\n\r\n")
                 .unwrap();
             stream.write_all(&[7u8; 16]).unwrap();
-            let meta = b"Artist - Title";
-            stream.write_all(&[meta.len() as u8]).unwrap();
-            stream.write_all(meta).unwrap();
+            // Real framing: the length byte is in units of 16. "Artist -
+            // Title" padded with NULs to forty-eight bytes is announced as 3.
+            let mut meta = b"Artist - Title".to_vec();
+            meta.resize(48, 0);
+            stream.write_all(&[3u8]).unwrap();
+            stream.write_all(&meta).unwrap();
             stream.write_all(&[9u8; 16]).unwrap();
             // A brief hold so the client's reads never see a closed socket
             // before it has drained what the server wrote.
