@@ -782,18 +782,42 @@ impl App {
     }
 }
 
+/// Puts the terminal back the way it was, however `run_tui` ends.
+///
+/// Teardown written out at the end of the event loop is skipped when a
+/// panic unwinds through it - and so are the `?` paths taken after setup
+/// succeeds: the shell the person lands back in would keep raw mode, the
+/// alternate screen and the mouse capture. Drop runs on every exit path.
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let mut out = std::io::stdout();
+        // Back to the plain title instead of a stale song title; terminals
+        // that do not understand a command simply ignore it.
+        let _ = crossterm::execute!(
+            out,
+            crossterm::event::DisableMouseCapture,
+            crossterm::terminal::LeaveAlternateScreen,
+            crossterm::terminal::SetTitle("kkmp".to_string())
+        );
+    }
+}
+
 /// The blocking event loop: terminal setup, redraw scheduling, key dispatch,
 /// and teardown (including stopping audio).
 pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
-    use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event as CEvent};
+    use crossterm::event::{self, EnableMouseCapture, Event as CEvent};
     use crossterm::execute;
-    use crossterm::terminal::{
-        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle,
-    };
+    use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen, SetTitle};
     use ratatui::backend::CrosstermBackend;
     use ratatui::Terminal;
 
     enable_raw_mode().map_err(crate::error::Error::Io)?;
+    // From here on, every exit path - a `?`, the quit key, a panic - puts
+    // the terminal back; see TerminalGuard.
+    let _guard = TerminalGuard;
     let mut out = std::io::stdout();
     execute!(out, EnterAlternateScreen).map_err(crate::error::Error::Io)?;
     // Mouse capture: clicks, drags and the wheel. Terminals that do not
@@ -908,13 +932,9 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
     // Final save, unconditionally: the quit key may have changed things in
     // the last few seconds since the periodic one.
     session::save(&session_path, &app.session());
-
-    disable_raw_mode().ok();
-    execute!(std::io::stdout(), DisableMouseCapture).ok();
-    execute!(std::io::stdout(), LeaveAlternateScreen).ok();
-    // Leave the terminal back at its plain name instead of a stale song title.
-    execute!(std::io::stdout(), SetTitle("kkmp".to_string())).ok();
     app.audio.stop();
+    // The terminal guard restores raw mode, the alternate screen and the
+    // mouse capture on the way out, panic included.
     result
 }
 
@@ -985,5 +1005,22 @@ pub fn fmt_duration_long(d: Duration) -> String {
         (0, 0) => format!("{}s", total % 60),
         (0, _) => format!("{m}m {}s", total % 60),
         _ => format!("{h}h {m:02}m"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TerminalGuard;
+
+    /// The guard's cleanup must not panic even when the terminal calls all
+    /// fail (no tty under the test harness): a Drop that panics while a
+    /// panic is unwinding would abort the process instead of restoring
+    /// anything.
+    #[test]
+    fn the_terminal_guard_survives_a_headless_drop() {
+        let guard = TerminalGuard;
+        // Dropping here is the whole test: if cleanup panicked, this would
+        // take the test down with it.
+        drop(guard);
     }
 }
