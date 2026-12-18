@@ -75,6 +75,9 @@ struct Shared {
     /// solid 7z entry): the UI paints a loading screen over the silence.
     loading: AtomicBool,
     audio_dead: AtomicBool,
+    /// True when the worker thread died of a panic rather than a clean exit:
+    /// the no-device banner would be a lie here, so the UI says so instead.
+    worker_lost: AtomicBool,
     volume_permille: AtomicU64,
     audio_error: Mutex<Option<String>>,
     /// What a live stream most recently said it is playing. Cleared whenever
@@ -499,7 +502,10 @@ impl Audio {
             Ok((stream, out)) => match Sink::try_new(&out) {
                 Ok(sink) => {
                     let shared_w = Arc::clone(&shared);
-                    handle = Some(thread::spawn(move || worker(rx, etx, shared_w, sink)));
+                    let shared_banner = Arc::clone(&shared);
+                    handle = Some(thread::spawn(move || {
+                        worker_guarded(&shared_banner, || worker(rx, etx, shared_w, sink))
+                    }));
                     stream_keep = Some(stream);
                 }
                 Err(e) => {
@@ -693,6 +699,12 @@ impl Audio {
         self.shared.audio_dead.load(Ordering::SeqCst)
     }
 
+    /// True when the worker thread died of a panic: playback is over, and no
+    /// command sent to it will ever run again.
+    pub fn worker_lost(&self) -> bool {
+        self.shared.worker_lost.load(Ordering::SeqCst)
+    }
+
     /// Non-blocking drain of worker events.
     pub fn poll_events(&self) -> Vec<Event> {
         let mut out = Vec::new();
@@ -743,6 +755,32 @@ impl Drop for Audio {
 }
 
 const TICK: Duration = Duration::from_millis(60);
+
+/// Runs the worker loop, containing a panic. Symphonia and the archive
+/// readers are third-party code on this thread, and a corrupt file can take
+/// the thread down mid-playback: without this, the sink drops, the sound
+/// stops, and the UI keeps showing a frozen "playing" state forever. The
+/// flags below are what the no-device path sets, so the banner the UI draws
+/// already knows how to say playback has stopped.
+fn worker_guarded(shared: &Arc<Shared>, work: impl FnOnce()) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    if let Err(payload) = outcome {
+        let msg = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_else(|| "no message".to_string());
+        *lock(&shared.audio_error) = Some(msg);
+        shared.worker_lost.store(true, Ordering::SeqCst);
+        shared.audio_dead.store(true, Ordering::SeqCst);
+        // Nothing will move again: a stale position must not sit there
+        // pretending to be current, and a load caught mid-flight must not
+        // leave the loading screen up forever.
+        shared.playing.store(NONE, Ordering::SeqCst);
+        shared.position_ms.store(0, Ordering::SeqCst);
+        shared.loading.store(false, Ordering::SeqCst);
+    }
+}
 
 /// The audio worker: owns the device stream + sink for its whole life, and is
 /// the only thread that calls the blocking rodio APIs.
@@ -1305,5 +1343,30 @@ mod viz_tests {
         .join()
         .ok();
         assert_eq!(*lock(&m), 7);
+    }
+
+    /// A decoder panic on a corrupt file must not leave the UI frozen on a
+    /// "playing" state: the guard sets the same flags the no-device path
+    /// uses, so the banner says playback stopped instead of lying.
+    #[test]
+    fn a_panicking_worker_is_contained_rather_than_freezing_the_ui() {
+        // Keep the expected panic off the test output.
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let shared = std::sync::Arc::new(Shared::default());
+        shared.playing.store(2, Ordering::SeqCst);
+        shared.loading.store(true, Ordering::SeqCst);
+        worker_guarded(&shared, || panic!("decoder blew up on a corrupt file"));
+        std::panic::set_hook(prev);
+
+        assert!(shared.worker_lost.load(Ordering::SeqCst));
+        assert!(shared.audio_dead.load(Ordering::SeqCst));
+        // No phantom playing state, no position pretending to be current,
+        // no loading screen hanging over the silence.
+        assert_eq!(shared.playing.load(Ordering::SeqCst), NONE);
+        assert_eq!(shared.position_ms.load(Ordering::SeqCst), 0);
+        assert!(!shared.loading.load(Ordering::SeqCst));
+        let err = lock(&shared.audio_error).clone().unwrap();
+        assert!(err.contains("decoder blew up"), "{err}");
     }
 }

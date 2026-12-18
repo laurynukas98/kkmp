@@ -155,13 +155,25 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if let Some(e) = &app.shown_error {
         draw_notice(f, e, area, Color::Red, " error ");
     } else if app.audio.audio_dead() && app.error.is_none() {
-        draw_notice(
-            f,
-            "no audio device: running silent, position is simulated",
-            area,
-            Color::DarkGray,
-            " audio ",
-        );
+        // A panicked worker is not a missing device: say what actually
+        // happened instead of promising simulated playback that never comes.
+        let (text, color) = if app.audio.worker_lost() {
+            (
+                format!(
+                    "playback stopped: {} - restart kkmp to play again",
+                    app.audio
+                        .audio_error()
+                        .unwrap_or_else(|| "an internal error".to_string())
+                ),
+                Color::Red,
+            )
+        } else {
+            (
+                "no audio device: running silent, position is simulated".to_string(),
+                Color::DarkGray,
+            )
+        };
+        draw_notice(f, &text, area, color, " audio ");
     }
     if app.confirm_remove.is_some() {
         // The confirm prompt is surfaced through the status line.
