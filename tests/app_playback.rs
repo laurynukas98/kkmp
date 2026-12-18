@@ -2684,3 +2684,26 @@ fn a_station_that_never_connected_says_unreachable() {
     assert!(err.contains("Station Nine"), "{err}");
     assert!(err.contains("unreachable"), "{err}");
 }
+
+/// A live stream that reaches its end has dropped: playback stops and says
+/// so, instead of silently skipping to the next track.
+#[test]
+fn a_dropped_station_says_so_instead_of_skipping() {
+    let mut a = app("dropped-station", 0);
+    let mut station = music_player::track::Track::new("http://radio.example/live");
+    station.title = Some("Station Nine".into());
+    a.playlist.add(station);
+    a.queue.note_added();
+    a.rebuild_rows();
+    a.queue.jump_to(0);
+    let path = a.playlist.tracks[0].path.clone();
+    a.handle_audio_event(music_player::audio::Event::Finished { path });
+    assert_eq!(
+        a.current_index(),
+        Some(0),
+        "the queue stays on the dropped station"
+    );
+    assert!(a.audio.playing_index().is_none(), "playback stopped");
+    assert!(a.status.contains("Station Nine"), "{}", a.status);
+    assert!(a.status.contains("reconnect"), "{}", a.status);
+}

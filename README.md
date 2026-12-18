@@ -166,7 +166,9 @@ to a `● LIVE` badge, and never in the list.
 
 Plain `http://` only: kkmp carries no TLS stack, so an `https://` station is
 refused with a message rather than half-supported. A live stream cannot be
-seeked, and the app says so instead of pretending.
+seeked, and the app says so instead of pretending. A station that stops
+sending audio stops playback and names itself in the status line - press play
+to reconnect; it never silently skips to the next track.
 
 ## Commands
 

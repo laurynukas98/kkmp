@@ -214,7 +214,23 @@ impl App {
             return;
         }
         if self.repeat == RepeatMode::One {
+            // For a station this reconnects, which is what repeat-one means
+            // for a stream that is supposed to be infinite.
             self.start_current(|app| app.queue.current());
+            return;
+        }
+        // A live stream that reaches its end has dropped, not finished:
+        // silently skipping to the next track would treat a fixed radio
+        // commitment as disposable. Say so, and let the user reconnect.
+        if let Some(name) = self
+            .queue
+            .current()
+            .and_then(|i| self.playlist.tracks.get(i))
+            .filter(|t| t.is_stream())
+            .map(|t| t.display_title())
+        {
+            self.audio.stop();
+            self.status = format!("{name} stopped sending audio - press play to reconnect");
             return;
         }
         match self.queue.advance(self.repeat) {
