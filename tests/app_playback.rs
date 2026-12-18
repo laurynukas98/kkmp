@@ -2582,3 +2582,88 @@ fn clicking_the_header_volume_mutes_and_unmutes() {
     assert!(a.on_mouse(click(r.x + r.width / 2, 0)));
     assert!(a.muted_from.is_none(), "clicking vol again should unmute");
 }
+
+/// A live station has no position to resume: saving one would have the next
+/// launch try - and fail - to seek the stream, and an older session that
+/// already carries one must not trigger that seek either.
+#[test]
+fn a_live_station_never_resumes_to_a_saved_position() {
+    let _serial = helpers::audio_lock();
+    // The save side: a station that has been playing for two minutes saves
+    // no position at all.
+    let mut a = app("live-save", 1);
+    let mut station = music_player::track::Track::new("http://radio.example/live");
+    station.title = Some("Station Nine".into());
+    a.playlist.add(station);
+    a.queue.note_added();
+    a.rebuild_rows();
+    a.queue.jump_to(1);
+    a.audio.set_playing_index(1);
+    a.audio.seek(Duration::from_secs(120));
+    assert!(a.current_track().is_some_and(|t| t.is_stream()));
+    assert_eq!(
+        a.session().position_ms,
+        0,
+        "a live station's listening time is not a position"
+    );
+
+    // The restore side: an older session carrying a position for a station
+    // must not seek on the next launch.
+    let dir = fixture("live-restore");
+    let store = music_player::storage::Store::open_at(dir.join("cfg")).unwrap();
+    let mut pl = music_player::playlist::Playlist::new("Radio");
+    let mut st = music_player::track::Track::new("http://radio.example/live");
+    st.title = Some("Station Nine".into());
+    pl.add(st);
+    store.save(&pl).unwrap();
+    let mut b = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        42,
+        false,
+        4,
+        10,
+    );
+    let s = music_player::session::Session {
+        playlist: Some("Radio".into()),
+        track_index: Some(0),
+        position_ms: 120_000,
+        was_playing: true,
+        ..Default::default()
+    };
+    b.restore_session(&s, false);
+    assert_eq!(b.current_index(), Some(0), "the station resumes");
+    assert!(b.audio.playing_index().is_some());
+    // A seek would have moved the simulated position to two minutes.
+    assert!(
+        b.audio.position() < Duration::from_secs(5),
+        "the restored station must not seek to its saved position, got {:?}",
+        b.audio.position()
+    );
+}
+
+/// A station selected in the list plays like any other track: its path is a
+/// URL, and no file could be gone.
+#[test]
+fn a_station_selected_in_the_list_plays() {
+    let _serial = helpers::audio_lock();
+    let mut a = app("station-play", 1);
+    let mut station = music_player::track::Track::new("http://radio.example/live");
+    station.title = Some("Station Nine".into());
+    a.playlist.add(station);
+    a.queue.note_added();
+    a.rebuild_rows();
+    a.track_state.select(Some(1));
+    a.play_selected();
+    assert!(
+        !a.error
+            .as_deref()
+            .is_some_and(|e| e.contains("file is gone")),
+        "a stream has no file to be gone: {:?}",
+        a.error
+    );
+    assert_eq!(a.current_index(), Some(1));
+    assert!(
+        a.audio.playing_index().is_some(),
+        "the station starts playing"
+    );
+}

@@ -30,7 +30,9 @@ impl App {
                 return;
             }
         };
-        if !path.is_file() {
+        // A stream's path is a URL: there is no file that could be gone,
+        // and the worker is the one that connects when it loads the track.
+        if !self.playlist.tracks[idx].is_stream() && !path.is_file() {
             self.error = Some(format!("file is gone: {}", path.display()));
             self.audio.stop();
             return;
@@ -69,6 +71,10 @@ impl App {
 
     /// Snapshot of everything needed to resume this playback later.
     pub fn session(&self) -> Session {
+        // A live station's position is only how long it had been playing:
+        // saving it would have the next launch try - and fail - to resume
+        // the stream to that point.
+        let live = self.current_track().is_some_and(|t| t.is_stream());
         Session {
             playlist: if self.playlist.is_empty() {
                 None
@@ -76,7 +82,11 @@ impl App {
                 Some(self.active.clone())
             },
             track_index: self.current_index(),
-            position_ms: self.audio.position().as_millis() as u64,
+            position_ms: if live {
+                0
+            } else {
+                self.audio.position().as_millis() as u64
+            },
             was_playing: self.audio.playing_index().is_some() && !self.audio.is_paused(),
             volume: self.volume,
             muted: self.muted_from.is_some(),
@@ -130,7 +140,15 @@ impl App {
                 // presses play.
                 let paused = force_paused || !s.was_playing;
                 self.start_current_with(|app| app.queue.current(), paused);
-                if s.position_ms > 0 {
+                // An older session may still carry a position for a station:
+                // a live stream has nothing to resume to, and seeking one
+                // would only draw a failure on startup.
+                let live = self
+                    .queue
+                    .current()
+                    .and_then(|i| self.playlist.tracks.get(i))
+                    .is_some_and(|t| t.is_stream());
+                if s.position_ms > 0 && !live {
                     self.audio.seek(Duration::from_millis(s.position_ms));
                 }
                 if paused {
