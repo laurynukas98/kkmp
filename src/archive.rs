@@ -83,9 +83,69 @@ fn keep(name: &str) -> bool {
     !name.ends_with('/') && !is_junk(name) && is_audio_file(Path::new(name))
 }
 
+/// A nested archive large enough to be worth looking into is extracted whole
+/// into memory, so the scan must not choke on a huge one: anything larger
+/// stays closed. 256 MiB covers a full CD rip of music.
+const NEST_CAP: u64 = 256 << 20;
+
+/// Whether a name looks like an archive that can be looked into. Only zip
+/// opens from memory; a nested rar or 7z would need its reader pointed at a
+/// file path, so those stay closed.
+fn nestable(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+}
+
+/// Extract a nested archive from its outer archive, bounded by `cap`.
+/// `None` means it is too large to look into.
+fn nested_bytes(outer: &Path, entry: &str, cap: u64) -> io::Result<Option<Vec<u8>>> {
+    let mut src = open_entry(outer, entry)?;
+    // Read cap + 1 bytes: a cap+1'th byte means "too large".
+    let mut buf = Vec::new();
+    src.by_ref().take(cap + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
 /// List the audio entries of a zip, rar or 7z archive, in archive order.
+/// An archive nested one level deep is looked into as well: its entries
+/// appear prefixed with the nested name. A deeper nest stays closed - each
+/// level would cost another whole extraction - and a nested archive that is
+/// corrupt or larger than [`NEST_CAP`] simply does not open.
 pub fn list_audio_entries(archive: &Path) -> io::Result<Vec<ArchiveEntry>> {
-    list(archive, keep)
+    let mut out = list(archive, keep)?;
+    let nested = list(archive, |name| {
+        !name.ends_with('/') && !is_junk(name) && nestable(name)
+    })?;
+    for e in nested {
+        // A broken or huge nested archive must not sink the whole listing.
+        let Ok(Some(bytes)) = nested_bytes(archive, &e.name, NEST_CAP) else {
+            continue;
+        };
+        let Ok(mut inner) = ZipArchive::new(Cursor::new(bytes)) else {
+            continue;
+        };
+        for i in 0..inner.len() {
+            let Ok(f) = inner.by_index(i) else {
+                continue;
+            };
+            let Ok(name) = f.name() else {
+                continue;
+            };
+            if keep(&name) {
+                out.push(ArchiveEntry {
+                    name: format!("{}/{name}", e.name),
+                    size: f.size(),
+                    packed: f.compressed_size(),
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Every regular file entry, unfiltered - used by the cover-art lookup, which
@@ -433,6 +493,13 @@ impl MediaSource for EntrySource {
 
 /// Open `entry` inside `archive` as a playable byte stream.
 pub fn open_entry(archive: &Path, entry: &str) -> io::Result<EntrySource> {
+    // A name with a slash may live inside a nested archive: extract the
+    // prefix, then open the rest within it.
+    if let Some((prefix, rest)) = entry.split_once('/') {
+        if nestable(prefix) {
+            return nested_entry(archive, prefix, rest);
+        }
+    }
     let ext = archive
         .extension()
         .and_then(|e| e.to_str())
@@ -455,6 +522,28 @@ pub fn open_entry(archive: &Path, entry: &str) -> io::Result<EntrySource> {
             format!("not an archive: {}", archive.display()),
         )),
     }
+}
+
+/// Open an entry inside a nested zip archive: the nested archive is extracted
+/// whole (bounded by [`NEST_CAP`]) and the entry is read out of it into
+/// memory, the same way rar and 7z entries are already handled.
+fn nested_entry(outer: &Path, prefix: &str, entry: &str) -> io::Result<EntrySource> {
+    let bytes = nested_bytes(outer, prefix, NEST_CAP)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("nested archive {prefix} is too large to open"),
+        )
+    })?;
+    let mut zip = ZipArchive::new(Cursor::new(bytes))?;
+    let mut f = zip.by_name(entry).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no entry {entry:?} in nested archive {prefix}"),
+        )
+    })?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    Ok(EntrySource::Mem(Cursor::new(buf)))
 }
 
 /// Decompress one rar entry fully into memory (RAR streams cannot seek).
@@ -578,6 +667,103 @@ mod tests {
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["album/01 - one.wav", "album/02 - two.mp3"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A zip built in memory from (name, bytes) pairs, stored so the fixture
+    /// stays small and the bytes survive round trips exactly.
+    fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts: zip::write::FileOptions<'_, '_, ()> = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in entries {
+                z.start_file(name.to_string(), opts).unwrap();
+                z.write_all(data).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        buf
+    }
+
+    /// An outer zip holding a top-level track and a nested zip; the nested
+    /// zip holds two tracks and a second-level zip with a track of its own.
+    fn make_nested_zip(dir: &Path) -> std::path::PathBuf {
+        let deep = zip_bytes(&[("disc/deep.mp3", b"dddddddd".as_slice())]);
+        let inner = zip_bytes(&[
+            ("disc/01 - a.mp3", b"aaaaaaaa".as_slice()),
+            ("disc/02 - b.mp3", b"bbbbbbbb".as_slice()),
+            ("disc/deep.zip", deep.as_slice()),
+        ]);
+        let path = dir.join("nested.zip");
+        let mut z = zip::ZipWriter::new(File::create(&path).unwrap());
+        let opts: zip::write::FileOptions<'_, '_, ()> =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        z.start_file("00 - top.mp3", opts).unwrap();
+        z.write_all(b"tttttttt").unwrap();
+        z.start_file("inner.zip", opts).unwrap();
+        z.write_all(&inner).unwrap();
+        z.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn a_nested_zip_shows_its_tracks() {
+        let dir = std::env::temp_dir().join(format!("kkmp_zip_nest_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = make_nested_zip(&dir);
+        let entries = list_audio_entries(&path).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        // Top level first, then the nested archive's own tracks, prefixed.
+        assert_eq!(
+            names,
+            vec![
+                "00 - top.mp3",
+                "inner.zip/disc/01 - a.mp3",
+                "inner.zip/disc/02 - b.mp3"
+            ]
+        );
+        // A second-level nest stays closed.
+        assert!(!names.iter().any(|n| n.contains("deep")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_nested_track_opens_for_playback() {
+        let dir = std::env::temp_dir().join(format!("kkmp_zip_nestplay_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = make_nested_zip(&dir);
+        let mut src = open_entry(&path, "inner.zip/disc/01 - a.mp3").unwrap();
+        let mut buf = Vec::new();
+        src.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"aaaaaaaa");
+        // A name that is not inside the nested archive is not found.
+        assert!(open_entry(&path, "inner.zip/disc/99 - nope.mp3").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_too_big_nested_archive_stays_closed() {
+        let dir = std::env::temp_dir().join(format!("kkmp_zip_nestcap_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = make_nested_zip(&dir);
+        // The nested zip is far bigger than four bytes: it stays closed.
+        assert!(nested_bytes(&path, "inner.zip", 4).unwrap().is_none());
+        // A cap above its size opens it.
+        assert!(nested_bytes(&path, "inner.zip", u64::MAX)
+            .unwrap()
+            .is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_zip_nests_are_nestable() {
+        assert!(nestable("disc1.zip"));
+        assert!(nestable("DISC1.ZIP"));
+        // rar and 7z readers need a file path; they stay closed.
+        assert!(!nestable("disc1.rar"));
+        assert!(!nestable("disc1.7z"));
+        assert!(!nestable("track.mp3"));
     }
 
     #[test]
