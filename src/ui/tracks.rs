@@ -399,6 +399,33 @@ pub(crate) struct RowCtx {
     hover: Option<usize>,
 }
 
+/// The number of table columns the current column choice shows.
+fn col_count(app: &App) -> usize {
+    Col::ALL.iter().filter(|c| app.cols.visible(**c)).count()
+}
+
+/// The widest visible column: where a group separator's label has room to
+/// read. The numbers mirror `track_table`'s column widths; the flexible
+/// columns only grow wider, which helps the label fit.
+fn widest_visible_col(app: &App) -> Option<Col> {
+    let width_of = |c: Col| -> u16 {
+        match c {
+            Col::Num => 4,
+            Col::Title => 42,
+            Col::Artist => 30,
+            Col::Length => 8,
+            Col::Format => 6,
+            Col::Year => 6,
+            Col::Album => 20,
+        }
+    };
+    Col::ALL
+        .iter()
+        .copied()
+        .filter(|c| app.cols.visible(*c))
+        .max_by_key(|c| width_of(*c))
+}
+
 pub(crate) fn track_rows<'a>(
     app: &App,
     pl: &'a Playlist,
@@ -408,14 +435,24 @@ pub(crate) fn track_rows<'a>(
     view.iter()
         .enumerate()
         .map(|(row, vr)| {
-            // A separator row: one bold label, the rest of the row empty.
+            // A separator row: the label goes into the widest visible column
+            // (the marker column is two wide, and a table cell never spans),
+            // with the other columns left empty.
             if let ViewRow::Header(label) = vr {
-                return Row::new(vec![Cell::from(Span::styled(
+                let mut cells: Vec<Cell> = vec![Cell::from(""); col_count(app) + 1];
+                let at = widest_visible_col(app).unwrap_or(Col::Num);
+                let pos = 1 + Col::ALL
+                    .iter()
+                    .take_while(|c| **c != at)
+                    .filter(|c| app.cols.visible(**c))
+                    .count();
+                cells[pos] = Cell::from(Span::styled(
                     format!("\u{258d} {label}"),
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
-                ))]);
+                ));
+                return Row::new(cells);
             }
             let idx = match vr.track() {
                 Some(i) => i,

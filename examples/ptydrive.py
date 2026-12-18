@@ -239,6 +239,14 @@ def main():
         "\u258d",
         scr.text()
     )
+    # A single-cell row once rendered "▍" with the label chopped off by the
+    # two-wide marker column: the glyph alone is not enough, real text must
+    # follow the glyph on the same line.
+    CHECKS[0] += 1
+    labeled = re.search(r"\u258d \S", scr.text()) is not None
+    print(f"  {'PASS' if labeled else 'FAIL'}  separator labels carry their text")
+    if not labeled:
+        FAILS.append("separator labels carry their text")
     send([":group off"])
     send(["\r"])
     drain(0.4)
