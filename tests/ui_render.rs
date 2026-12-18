@@ -3,7 +3,7 @@
 //! column that overflows, a status line that gets cut off, or a track list
 //! that silently shows nothing.
 
-use music_player::app::{App, Mode, Tab};
+use music_player::app::{App, GroupBy, Mode, Tab};
 use music_player::track::Track;
 
 mod helpers;
@@ -213,6 +213,49 @@ fn a_narrow_terminal_does_not_panic_or_garble() {
 }
 
 #[test]
+fn a_narrow_terminal_keeps_the_header_state_that_fits() {
+    // The tab titles alone take 28 columns. Beside them only the repeat
+    // state fits at phone-ish widths, and repeat is the part worth keeping:
+    // volume also appears in the now playing box, repeat appears nowhere
+    // else. Below ~40 columns nothing fits and the state yields entirely.
+    let mut a = populated("narrow-header");
+    a.set_repeat(music_player::playlist::RepeatMode::All);
+
+    // The footer names the same keys, so every assertion is scoped to the
+    // header line itself.
+    let s = render(&mut a, 44, 12);
+    let head = &s.lines[0];
+    assert!(
+        head.contains("repeat all"),
+        "the repeat state should survive at 44 columns:\n{}",
+        s.dump()
+    );
+    assert!(
+        !head.contains("shuffle") && !head.contains("vol"),
+        "only the most valuable part fits beside the tabs:\n{}",
+        s.dump()
+    );
+
+    let s = render(&mut a, 36, 12);
+    assert!(
+        !s.lines[0].contains("repeat"),
+        "nothing fits beside the tabs at 36 columns:\n{}",
+        s.dump()
+    );
+
+    // Wide enough for everything, in the usual order.
+    let s = render(&mut a, 100, 24);
+    let head = &s.lines[0];
+    let sh = head.find("shuffle").unwrap_or(usize::MAX);
+    let rp = head.find("repeat").unwrap_or(usize::MAX);
+    let vo = head.find("vol").unwrap_or(usize::MAX);
+    assert!(
+        sh < rp && rp < vo && vo != usize::MAX,
+        "the wide header keeps all three parts in order:\n{head}"
+    );
+}
+
+#[test]
 fn filter_narrows_the_list_without_losing_the_status_count() {
     let mut a = populated("filter");
     a.filter = "beta".into();
@@ -223,8 +266,12 @@ fn filter_narrows_the_list_without_losing_the_status_count() {
         "matching row should show:\n{}",
         s.dump()
     );
-    assert!(
-        !s.contains("First Song"),
+    // The now playing box still names the loaded track while the list is
+    // filtered, so the hidden-row check counts how often it appears: once in
+    // the box, never as a list row.
+    assert_eq!(
+        s.lines.iter().filter(|l| l.contains("First Song")).count(),
+        1,
         "non-matching rows must be hidden:\n{}",
         s.dump()
     );
@@ -279,8 +326,8 @@ fn long_titles_are_truncated_not_wrapped_over_the_row() {
     a.queue.note_added();
     a.rebuild_rows();
     let s = render(&mut a, 60, 20);
-    // The title is cut to the column width, so it cannot spill onto a second row:
-    // one track must produce exactly one row.
+    // The title is cut to the column width, so it cannot spill onto a second
+    // row: the box head and the table row each appear exactly once.
     let hits: Vec<&String> = s
         .lines
         .iter()
@@ -288,8 +335,8 @@ fn long_titles_are_truncated_not_wrapped_over_the_row() {
         .collect();
     assert_eq!(
         hits.len(),
-        1,
-        "a long title must stay on a single row:\n{}",
+        2,
+        "a long title must stay on a single row (box head + table row):\n{}",
         s.dump()
     );
     for l in &s.lines {
@@ -438,6 +485,7 @@ fn loading_overlay_shows_metadata_progress() {
         updated: 1,
         start: std::time::Instant::now(),
         to_browse: false,
+        snapshot: std::sync::Arc::new(vec![]),
     });
     let buf = render(&mut a, 80, 24);
     assert!(buf.contains("Reading titles & tags… 3/10"));
@@ -565,9 +613,11 @@ fn deleting_from_a_scrolled_playlist_list_refreshes_the_panel() {
     let mut a = App::new(store, 1, false, 3, 6);
     a.refresh_playlists();
     a.tab = Tab::Playlists;
-    // Scroll to the bottom so the offset is well past zero.
+    // Scroll to the bottom so the offset is well past zero. The screen is
+    // tall enough that the whole remaining list fits after the delete, which
+    // is what "the neighbours stay" is about.
     a.playlists_state.select(Some(5));
-    let scrolled = render(&mut a, 100, 10);
+    let scrolled = render(&mut a, 100, 12);
     assert!(
         a.playlist_offset > 0,
         "setup should have scrolled: {}",
@@ -576,14 +626,15 @@ fn deleting_from_a_scrolled_playlist_list_refreshes_the_panel() {
 
     a.delete_playlist("a3");
 
-    let after = render(&mut a, 100, 10);
-    let rows: Vec<&String> = after.lines.iter().take(8).collect();
+    let after = render(&mut a, 100, 12);
+    // Everything but the status line: that one legitimately echoes the name.
+    let rows: Vec<&String> = after.lines.iter().take(11).collect();
     assert!(
         !rows.iter().any(|l| l.contains("a3")),
         "ghost row after deleting from a scrolled list:\n{}",
         after.dump()
     );
-    // The panel is scrolled, so only the tail of the five is on screen.
+    // The panel is scrolled, so the tail of the five is what stays on screen.
     assert!(
         after.contains("playlists (5)"),
         "the count should drop:\n{}",
@@ -635,4 +686,103 @@ fn removing_a_track_updates_the_count_in_the_panel() {
         "the panel still shows the old count:\n{}",
         after.dump()
     );
+}
+
+/// A live station shows its own name in the list and says LIVE in Now
+/// Playing; whatever metadata the stream would publish belongs to that box
+/// only, never to the list entry.
+#[test]
+fn a_stream_shows_live_and_keeps_its_station_name() {
+    let mut a = app("radio-render");
+    let mut t = Track::new("http://radio.example/live");
+    t.title = Some("Station Nine".into());
+    a.playlist.add(t);
+    a.queue.note_added();
+    a.rebuild_rows();
+    a.audio.set_playing_index(0);
+
+    a.tab = Tab::Tracks;
+    let list = render(&mut a, 100, 24);
+    assert!(list.contains("Station Nine"), "{}", list.dump());
+
+    a.tab = Tab::NowPlaying;
+    let now = render(&mut a, 100, 24);
+    assert!(now.contains("LIVE"), "{}", now.dump());
+    assert!(
+        now.contains("Station Nine"),
+        "the station's own name stands in until the stream speaks"
+    );
+}
+
+#[test]
+fn the_silent_notice_steps_out_of_the_way_while_playing() {
+    // A headless host runs on the simulated transport. The notice says so at
+    // idle, but a box sitting over the list for the whole session would hide
+    // the very tracks it is meant to sit beside: once something plays, the
+    // moving position bar is the signal.
+    let mut a = populated("list");
+    // The forced-silent test host starts with an "audio unavailable" error,
+    // which the event loop clears after 8 seconds; what remains is the grey
+    // notice. Settle directly into that steady state instead of waiting it
+    // out. A host with a live device never shows the notice at all.
+    if !a.audio.audio_dead() {
+        return;
+    }
+    a.error = None;
+    a.shown_error = None;
+
+    let idle = render(&mut a, 100, 24);
+    assert!(
+        idle.contains("no audio device"),
+        "idle carries the notice:\n{}",
+        idle.dump()
+    );
+
+    a.audio.set_playing_index(0);
+    let playing = render(&mut a, 100, 24);
+    assert!(
+        !playing.contains("no audio device"),
+        "playing must not cover the list:\n{}",
+        playing.dump()
+    );
+}
+
+#[test]
+fn a_grouped_list_keeps_its_first_separator_at_the_top() {
+    let mut a = populated("group-scroll");
+    a.set_grouping(GroupBy::Artist);
+    // Rows: [separator Alpha, First Song, separator Beta, Second Song,
+    // separator Gamma, Third Song]. The selection sits on the first track
+    // while the persisted offset has scrolled past the separator above it:
+    // the offset rule must pull the window back up, or the separator stays
+    // clipped off the top for good (it can never be selected, so nothing
+    // else would ever scroll it back into view).
+    a.track_state.select(Some(1));
+    a.track_offset = 1;
+    let s = render(&mut a, 90, 16);
+    let header_row = s
+        .lines
+        .iter()
+        .position(|l| l.contains("TITLE"))
+        .expect("the column header is drawn");
+    assert!(
+        s.lines[header_row + 1].contains("▍ Alpha"),
+        "the first separator must sit right below the column header, screen was:\n{}",
+        s.dump()
+    );
+}
+
+#[test]
+fn the_now_playing_tab_draws_group_separators() {
+    let mut a = populated("now-group-draw");
+    a.set_grouping(GroupBy::Artist);
+    a.tab = Tab::NowPlaying;
+    let s = render(&mut a, 90, 16);
+    for label in ["▍ Alpha", "▍ Beta", "▍ Gamma"] {
+        assert!(
+            s.contains(label),
+            "missing {label}, screen was:\n{}",
+            s.dump()
+        );
+    }
 }

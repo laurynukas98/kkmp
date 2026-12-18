@@ -1,1 +1,0 @@
-MPRIS2 (D-Bus) Integration

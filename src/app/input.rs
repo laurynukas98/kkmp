@@ -92,6 +92,10 @@ impl App {
                 self.cycle_repeat();
                 true
             }
+            Hit::Vol => {
+                self.toggle_mute();
+                true
+            }
             Hit::PlaylistRow(i) => {
                 self.playlists_state.select(Some(i));
                 if double {
@@ -100,6 +104,8 @@ impl App {
                 true
             }
             Hit::TrackRow(p) => {
+                // A click on a separator lands on its first track instead.
+                let p = self.snap_to_track(p, true).unwrap_or(p);
                 self.track_state.select(Some(p));
                 if double {
                     self.play_selected();
@@ -107,6 +113,8 @@ impl App {
                 true
             }
             Hit::NowRow(p) => {
+                // A click on a separator lands on its first track instead.
+                let p = snap_row_in(&self.now_view, p, true).unwrap_or(p);
                 self.now_state.select(Some(p));
                 if double {
                     self.play_selected();
@@ -133,7 +141,7 @@ impl App {
     pub fn play_selected(&mut self) {
         let from_now = self.tab == Tab::NowPlaying;
         let sel = if from_now {
-            self.now_state.selected()
+            self.selected_now_track()
         } else {
             self.selected_track()
         };
@@ -302,6 +310,42 @@ impl App {
             return;
         }
 
+        // While the help overlay is open, navigation keys scroll it instead
+        // of reaching the list behind: it is taller than most terminals and
+        // used to silently cut off its own command list.
+        if self.help {
+            let scrolled = match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.help_offset = self.help_offset.saturating_sub(1);
+                    true
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.help_offset = self.help_offset.saturating_add(1);
+                    true
+                }
+                KeyCode::PageUp => {
+                    self.help_offset = self.help_offset.saturating_sub(10);
+                    true
+                }
+                KeyCode::PageDown => {
+                    self.help_offset = self.help_offset.saturating_add(10);
+                    true
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    self.help_offset = 0;
+                    true
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    self.help_offset = u16::MAX;
+                    true
+                }
+                _ => false,
+            };
+            if scrolled {
+                return;
+            }
+        }
+
         // Global keys.
         match key.code {
             KeyCode::Char(':') => {
@@ -316,6 +360,9 @@ impl App {
             }
             KeyCode::Char('?') => {
                 self.help = !self.help;
+                if self.help {
+                    self.help_offset = 0;
+                }
                 return;
             }
             KeyCode::Esc => {
@@ -438,8 +485,12 @@ impl App {
             Tab::Playlists => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => self.scroll_list(-1),
                 KeyCode::Down | KeyCode::Char('j') => self.scroll_list(1),
+                KeyCode::PageUp => self.scroll_list(-10),
+                KeyCode::PageDown => self.scroll_list(10),
                 KeyCode::Home => self.scroll_list(-10_000),
                 KeyCode::End => self.scroll_list(10_000),
+                KeyCode::Char('g') => self.scroll_list(-10_000),
+                KeyCode::Char('G') => self.scroll_list(10_000),
                 KeyCode::Enter | KeyCode::Char('o') | KeyCode::Char('l') => {
                     self.open_selected_playlist()
                 }
@@ -532,7 +583,7 @@ impl App {
                 KeyCode::Enter | KeyCode::Char('o') => self.play_selected(),
                 KeyCode::Char('u') => self.move_selected(-1, true),
                 KeyCode::Char('d') => self.move_selected(1, true),
-                KeyCode::Char('x') => match self.now_state.selected() {
+                KeyCode::Char('x') => match self.selected_now_track() {
                     Some(i) => self.remove_track(i, true),
                     None => self.error = Some(NO_TRACK.into()),
                 },
@@ -563,22 +614,26 @@ impl App {
                 self.playlists_state.select(Some(next));
             }
             Tab::NowPlaying => {
-                let len = self.playlist.len();
+                let len = self.now_view.len();
                 if len == 0 {
                     return;
                 }
                 let cur = self.now_state.selected().unwrap_or(0) as i32;
                 let next = (cur + delta).clamp(0, len as i32 - 1) as usize;
-                self.now_state.select(Some(next));
+                self.now_state
+                    .select(Some(step_row(&self.now_view, cur as usize, next, delta)));
             }
             _ => {
-                let len = self.rows.len();
+                let len = self.view.len();
                 if len == 0 {
                     return;
                 }
                 let cur = self.track_state.selected().unwrap_or(0) as i32;
                 let next = (cur + delta).clamp(0, len as i32 - 1) as usize;
-                self.track_state.select(Some(next));
+                // Separators are drawn but never selected: step over them,
+                // and at a boundary take the first track on the other side.
+                self.track_state
+                    .select(Some(step_row(&self.view, cur as usize, next, delta)));
             }
         }
     }
@@ -660,7 +715,10 @@ impl App {
 
     pub(crate) fn exec(&mut self, cmd: AppCommand) {
         match cmd {
-            AppCommand::Help => self.help = true,
+            AppCommand::Help => {
+                self.help = true;
+                self.help_offset = 0;
+            }
             AppCommand::Quit { force } => {
                 if self.dirty && !force {
                     self.error = Some(UNSAVED_GUIDE.into());
@@ -670,6 +728,7 @@ impl App {
             }
             AppCommand::Add(path) => self.add_folder(Path::new(&path)),
             AppCommand::AddFile(path) => self.add_file(Path::new(&path)),
+            AppCommand::AddUrl(url, name) => self.add_url(&url, name),
             AppCommand::Save(as_name) => self.save_playlist(as_name.as_deref()),
             AppCommand::SaveAs(name) => self.create_from_current(&name),
             AppCommand::New(name) => self.create_playlist(&name),
@@ -685,13 +744,15 @@ impl App {
             AppCommand::Rename(name) => self.rename_playlist(&name),
             AppCommand::Delete(name) => {
                 if self.confirm_remove.is_none() {
-                    self.confirm_remove = Some(
-                        self.playlist_names
-                            .iter()
-                            .position(|n| n == &name)
-                            .unwrap_or(usize::MAX),
-                    );
-                    self.status = format!("Delete playlist {name}? press y to confirm");
+                    // Only a playlist that exists can be confirmed away: an
+                    // unknown name is reported, not a prompt that does nothing.
+                    match self.playlist_names.iter().position(|n| n == &name) {
+                        Some(idx) => {
+                            self.confirm_remove = Some(idx);
+                            self.status = format!("Delete playlist {name}? press y to confirm");
+                        }
+                        None => self.error = Some(format!("no playlist named {name}")),
+                    }
                 }
             }
             AppCommand::Play => self.play_selected(),
@@ -706,7 +767,11 @@ impl App {
             AppCommand::Stop => self.stop(),
             AppCommand::Next => self.next_track(),
             AppCommand::Previous => self.previous_track(),
-            AppCommand::Restart => self.audio.seek(Duration::ZERO),
+            AppCommand::Restart => {
+                if self.playing_or_error() {
+                    self.seek_to(Duration::ZERO);
+                }
+            }
             AppCommand::SeekTo(secs) => self.jump_to_seconds(secs),
             AppCommand::SeekBy(delta) => self.seek_by(delta),
             AppCommand::Volume(v) => {
@@ -733,6 +798,7 @@ impl App {
                 }
             }
             AppCommand::Move(delta) => self.move_selected(delta, false),
+            AppCommand::Group(mode) => self.set_grouping(mode),
             AppCommand::Sort => self.sort_current(),
             AppCommand::ClearTracks => self.clear_current(),
             AppCommand::AddTo(name) => match self.selected_track() {

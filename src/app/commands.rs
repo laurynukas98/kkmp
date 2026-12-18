@@ -8,6 +8,7 @@ pub enum AppCommand {
     Quit { force: bool },
     Add(String),
     AddFile(String),
+    AddUrl(String, Option<String>),
     Save(Option<String>),
     SaveAs(String),
     New(String),
@@ -31,6 +32,7 @@ pub enum AppCommand {
     Remove(Option<usize>),
     Move(i32),
     Sort,
+    Group(GroupBy),
     ClearTracks,
     AddTo(Option<String>),
     Probe,
@@ -59,8 +61,32 @@ pub fn parse_command(line: &str, current_filter: &str) -> std::result::Result<Ap
         "quit" | "exit" | "q" => AppCommand::Quit {
             force: rest.contains("--force") || rest.contains("-f"),
         },
-        "add" => AppCommand::Add(arg()?.to_string()),
+        "add" => {
+            let target = arg()?.to_string();
+            // A URL given to :add is a station, not a folder to scan. The
+            // scheme check lives in is_stream so http and https cannot drift.
+            if crate::stream::is_stream(std::path::Path::new(&target)) {
+                AppCommand::AddUrl(target, None)
+            } else {
+                AppCommand::Add(target)
+            }
+        }
         "add-file" | "addfile" => AppCommand::AddFile(arg()?.to_string()),
+        "add-url" | "addurl" | "radio" => {
+            // `:add-url URL [NAME]` — everything after the URL is the name
+            // the playlist entry keeps, however the stream describes itself.
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let url = parts
+                .next()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(":add-url needs a URL")?;
+            let name = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            AppCommand::AddUrl(url.to_string(), name)
+        }
         "save" => {
             // `:save --as NAME` saves under a new name, which is what keeps two
             // playlists with the same title from clobbering each other.
@@ -107,8 +133,26 @@ pub fn parse_command(line: &str, current_filter: &str) -> std::result::Result<Ap
                 None => return Err(format!("cannot read a time in :seek {rest}")),
             }
         }
-        "fwd" | "forward" => AppCommand::SeekBy(parse_clock(rest).unwrap_or(10) as i64),
-        "back" | "rewind" => AppCommand::SeekBy(-(parse_clock(rest).unwrap_or(10) as i64)),
+        "fwd" | "forward" => {
+            // A bare ":fwd" steps the default ten seconds; an unreadable
+            // number is a mistake, reported like every other bad argument.
+            let secs = if rest.trim().is_empty() {
+                10
+            } else {
+                parse_clock(rest.trim())
+                    .ok_or_else(|| format!("cannot read a time in :fwd {rest}"))?
+            };
+            AppCommand::SeekBy(secs as i64)
+        }
+        "back" | "rewind" => {
+            let secs = if rest.trim().is_empty() {
+                10
+            } else {
+                parse_clock(rest.trim())
+                    .ok_or_else(|| format!("cannot read a time in :back {rest}"))?
+            };
+            AppCommand::SeekBy(-(secs as i64))
+        }
         "vol" | "volume" => {
             if rest.is_empty() {
                 return Err("vol needs a number, e.g. :vol 50".into());
@@ -117,8 +161,9 @@ pub fn parse_command(line: &str, current_filter: &str) -> std::result::Result<Ap
                 .trim_end_matches('%')
                 .parse::<f32>()
                 .map_err(|_| format!("not a number: {rest}"))?;
-            let v = if v <= 1.0 && !rest.contains('.') {
-                // ":vol 1" reads as 1% for most people; ":vol 0.1" is 10%.
+            let v = if v <= 1.0 {
+                // 0..1 reads as a fraction of full volume (":vol 0.5" is
+                // half); 1..100 reads as a percentage (":vol 40" is 40%).
                 v * 100.0
             } else {
                 v
@@ -164,6 +209,13 @@ pub fn parse_command(line: &str, current_filter: &str) -> std::result::Result<Ap
             other => return Err(format!("move takes up|down, got {other}")),
         },
         "sort" => AppCommand::Sort,
+        "group" => {
+            let word = arg()?;
+            AppCommand::Group(
+                GroupBy::parse(word)
+                    .ok_or_else(|| format!("group takes off|artist|album|year, got {word}"))?,
+            )
+        }
         "clear" => {
             // Bare `:clear` means "clear the filter"; `:clear tracks` empties the
             // playlist, which is destructive enough to want its own wording.
@@ -234,6 +286,48 @@ mod command_tests {
     }
 
     #[test]
+    fn add_url_takes_a_url_and_keeps_its_name() {
+        assert_eq!(
+            cmd(":add-url http://a/b My Station"),
+            Ok(AppCommand::AddUrl(
+                "http://a/b".to_string(),
+                Some("My Station".to_string())
+            ))
+        );
+        assert_eq!(
+            cmd(":add-url http://a/b"),
+            Ok(AppCommand::AddUrl("http://a/b".to_string(), None))
+        );
+        // :radio is the same gesture under a name that says what it is.
+        assert_eq!(
+            cmd(":radio http://a/b"),
+            Ok(AppCommand::AddUrl("http://a/b".to_string(), None))
+        );
+        // A URL given to :add is a station, not a folder to scan.
+        assert_eq!(
+            cmd(":add http://a/b"),
+            Ok(AppCommand::AddUrl("http://a/b".to_string(), None))
+        );
+        assert_eq!(
+            cmd(":add ~/Music"),
+            Ok(AppCommand::Add("~/Music".to_string()))
+        );
+        // Without a URL the command asks for one.
+        assert!(cmd(":add-url").is_err());
+    }
+
+    #[test]
+    fn group_command_takes_a_mode() {
+        use crate::app::GroupBy;
+        assert_eq!(cmd(":group artist"), Ok(AppCommand::Group(GroupBy::Artist)));
+        assert_eq!(cmd(":group OFF"), Ok(AppCommand::Group(GroupBy::Off)));
+        assert!(cmd(":group genre")
+            .unwrap_err()
+            .contains("off|artist|album|year"));
+        assert!(cmd(":group").is_err(), "a bare :group needs its argument");
+    }
+
+    #[test]
     fn empty_line_is_not_an_error() {
         // The UI treats an empty input as "do nothing"; anything else must be
         // reported so a typo does not look like it worked.
@@ -256,12 +350,23 @@ mod command_tests {
             ":fwd with no argument uses the default step"
         );
         assert!(cmd(":seek nonsense").is_err());
+        // An unreadable step is reported like every other bad argument,
+        // not silently replaced by the default.
+        assert!(cmd(":fwd abc").is_err());
+        assert!(cmd(":back xyz").is_err());
+        assert_eq!(cmd(":fwd 30"), Ok(AppCommand::SeekBy(30)));
+        assert_eq!(cmd(":back 30"), Ok(AppCommand::SeekBy(-30)));
     }
 
     #[test]
     fn volume_bounds_are_validated() {
         assert_eq!(cmd(":vol 40"), Ok(AppCommand::Volume(0.4)));
         assert_eq!(cmd(":vol 40%"), Ok(AppCommand::Volume(0.4)));
+        // 0..1 reads as a fraction of full volume, 1..100 as a percentage.
+        assert_eq!(cmd(":vol 0.5"), Ok(AppCommand::Volume(0.5)));
+        assert_eq!(cmd(":vol 0.1"), Ok(AppCommand::Volume(0.1)));
+        assert_eq!(cmd(":vol 1"), Ok(AppCommand::Volume(1.0)));
+        assert_eq!(cmd(":vol 1.0"), Ok(AppCommand::Volume(1.0)));
         assert!(cmd(":vol 400").is_err());
         assert!(cmd(":vol loud").is_err());
         assert!(
@@ -344,10 +449,26 @@ mod command_tests {
         match crate::cli::parse(&mut argv.into_iter()).unwrap() {
             Command::Run(o) => {
                 assert!(o.shuffle);
-                assert_eq!(o.repeat, Repeat::One);
-                assert!((o.volume - 0.5).abs() < 1e-6);
+                assert_eq!(o.repeat, Some(Repeat::One));
+                assert!((o.volume.unwrap() - 0.5).abs() < 1e-6);
                 assert_eq!(o.source.unwrap().to_str().unwrap(), "some/folder");
                 assert!(o.probe, "metadata is read unless --no-probe is given");
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_flags_absent_stay_absent() {
+        use crate::cli::Command;
+        // Volume, repeat and the seed must be told apart from their defaults:
+        // a restored session keeps its own values when the flags are missing.
+        let argv = ["some/folder"].iter().map(|s| s.to_string());
+        match crate::cli::parse(&mut argv.into_iter()).unwrap() {
+            Command::Run(o) => {
+                assert_eq!(o.volume, None);
+                assert_eq!(o.repeat, None);
+                assert_eq!(o.shuffle_seed, 0);
             }
             other => panic!("expected Run, got {other:?}"),
         }
@@ -371,6 +492,18 @@ mod command_tests {
         );
         let over = ["--volume", "120"].iter().map(|s| s.to_string());
         assert!(crate::cli::parse(&mut over.into_iter()).is_err());
+        // --new names the startup scan: without a folder there is nothing
+        // to save, and the mistake must not pass in silence.
+        let new_alone = ["--new", "X"].iter().map(|s| s.to_string());
+        assert!(
+            crate::cli::parse(&mut new_alone.into_iter()).is_err(),
+            "--new without a folder is refused"
+        );
+        let new_with = ["--new", "X", "folder"].iter().map(|s| s.to_string());
+        match crate::cli::parse(&mut new_with.into_iter()).unwrap() {
+            crate::cli::Command::Run(o) => assert_eq!(o.new_playlist.as_deref(), Some("X")),
+            other => panic!("expected Run, got {other:?}"),
+        }
         let good = ["--help"].iter().map(|s| s.to_string());
         assert_eq!(
             crate::cli::parse(&mut good.into_iter()).unwrap(),

@@ -168,9 +168,11 @@ impl Store {
             )));
         }
         let mut pl = self.load(old)?;
-        self.delete(old)?;
         pl.name = new.clone();
+        // The new file is saved first: a write that fails (full or read-only
+        // disk) must leave the original untouched - kkmp has no undo.
         self.save(&pl)?;
+        self.delete(old)?;
         Ok(new)
     }
 }
@@ -283,6 +285,25 @@ mod tests {
         assert_eq!(new, "new");
         assert!(!store.exists("old"));
         assert_eq!(store.load("new").unwrap().tracks.len(), 1);
+        let _ = fs::remove_dir_all(store.dir());
+    }
+
+    /// A rename whose write fails must not take the original with it: the
+    /// new file lands first, the old one is deleted only after that worked.
+    #[test]
+    fn a_failed_rename_write_keeps_the_original() {
+        let store = tmp_store("rename-fail");
+        let mut pl = Playlist::new("old");
+        pl.add(Track::new("/x.mp3"));
+        store.save(&pl).unwrap();
+
+        // A directory parked on the target path makes the atomic write fail.
+        fs::create_dir(store.dir().join("new.json")).unwrap();
+        assert!(store.rename("old", "new").is_err());
+        assert!(
+            store.exists("old"),
+            "the original must survive a failed rename"
+        );
         let _ = fs::remove_dir_all(store.dir());
     }
 

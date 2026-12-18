@@ -192,6 +192,19 @@ mod linux {
             .build()
     }
 
+    /// Whether the metadata a widget draws changed: the title is not the
+    /// whole of it. A probe pass fills artist, album and the duration in
+    /// after the track is already known, and cue-sheet tracks share one
+    /// file path while differing in id.
+    pub(super) fn metadata_changed(now: &Status, last: &Status) -> bool {
+        now.path != last.path
+            || now.title != last.title
+            || now.artist != last.artist
+            || now.album != last.album
+            || now.id != last.id
+            || now.length_us != last.length_us
+    }
+
     /// Poll the snapshot and emit the signals for whatever changed.
     pub fn watch(conn: zbus::blocking::Connection, watched: Arc<Mutex<Status>>) {
         let Ok(iface) = conn.object_server().interface::<_, Player>(PATH) else {
@@ -213,7 +226,7 @@ mod linux {
                 let _ =
                     zbus::block_on(emitter.emit(PLAYER, "PlaybackStatusChanged", &(now.state(),)));
             }
-            if now.path != last.path || now.title != last.title {
+            if metadata_changed(&now, &last) {
                 let _ = zbus::block_on(emitter.emit(PLAYER, "MetadataChanged", &()));
             }
             if (now.volume - last.volume).abs() > f64::EPSILON {
@@ -294,13 +307,23 @@ mod linux {
 
         #[zbus(property)]
         fn supported_mime_types(&self) -> Vec<String> {
+            // One entry per extension in track::AUDIO_EXTENSIONS that has a
+            // registered media type, so a desktop does not offer kkmp a file
+            // it would then refuse to scan.
             [
                 "audio/mpeg",
                 "audio/flac",
                 "audio/ogg",
+                "audio/oga",
+                "audio/opus",
                 "audio/mp4",
                 "audio/wav",
                 "audio/aac",
+                "audio/x-ms-wma",
+                "audio/x-aiff",
+                "audio/x-ape",
+                "audio/x-matroska",
+                "audio/webm",
             ]
             .iter()
             .map(|s| (*s).to_string())
@@ -491,6 +514,38 @@ mod tests {
 
         #[zbus(property)]
         fn metadata(&self) -> zbus::Result<HashMap<String, zbus::zvariant::OwnedValue>>;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn metadata_changed_covers_what_a_widget_draws() {
+        use super::linux::metadata_changed;
+        let base = Status::default();
+        assert!(!metadata_changed(&base, &base), "nothing moved");
+
+        let title = Status {
+            title: "Song".into(),
+            ..Default::default()
+        };
+        assert!(metadata_changed(&title, &base));
+
+        // The probe pass filling tags in after the fact is the case the old
+        // path/title-only check missed.
+        let tagged = Status {
+            title: "Song".into(),
+            artist: "Someone".into(),
+            ..Default::default()
+        };
+        assert!(
+            metadata_changed(&tagged, &title),
+            "an artist-only change is a metadata change"
+        );
+        let mut albumed = tagged.clone();
+        albumed.album = "An Album".into();
+        assert!(metadata_changed(&albumed, &tagged));
+        let mut timed = albumed.clone();
+        timed.length_us = 210_000_000;
+        assert!(metadata_changed(&timed, &albumed));
     }
 
     #[test]

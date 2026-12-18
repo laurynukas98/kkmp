@@ -69,6 +69,11 @@ impl Track {
         self.duration_ms = d.map(|d| d.as_millis() as u64);
     }
 
+    /// True when the track is an internet radio stream rather than a file.
+    pub fn is_stream(&self) -> bool {
+        crate::stream::is_stream(&self.path)
+    }
+
     /// Best-effort title: tag title when present, otherwise the file stem -
     /// of the entry inside an archive when there is one.
     pub fn display_title(&self) -> String {
@@ -98,8 +103,12 @@ impl Track {
     }
 
     /// The file kind for the column: the member's extension when the track
-    /// lives inside an archive, else the file's own.
+    /// lives inside an archive, else the file's own. Streams have no file at
+    /// all, so they get their own word.
     pub fn display_format(&self) -> String {
+        if crate::stream::is_stream(&self.path) {
+            return "radio".to_string();
+        }
         let src = match &self.entry {
             Some(e) => Path::new(e),
             None => &self.path,

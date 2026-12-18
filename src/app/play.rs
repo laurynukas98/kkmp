@@ -30,7 +30,9 @@ impl App {
                 return;
             }
         };
-        if !path.is_file() {
+        // A stream's path is a URL: there is no file that could be gone,
+        // and the worker is the one that connects when it loads the track.
+        if !self.playlist.tracks[idx].is_stream() && !path.is_file() {
             self.error = Some(format!("file is gone: {}", path.display()));
             self.audio.stop();
             return;
@@ -69,6 +71,10 @@ impl App {
 
     /// Snapshot of everything needed to resume this playback later.
     pub fn session(&self) -> Session {
+        // A live station's position is only how long it had been playing:
+        // saving it would have the next launch try - and fail - to resume
+        // the stream to that point.
+        let live = self.current_track().is_some_and(|t| t.is_stream());
         Session {
             playlist: if self.playlist.is_empty() {
                 None
@@ -76,7 +82,11 @@ impl App {
                 Some(self.active.clone())
             },
             track_index: self.current_index(),
-            position_ms: self.audio.position().as_millis() as u64,
+            position_ms: if live {
+                0
+            } else {
+                self.audio.position().as_millis() as u64
+            },
             was_playing: self.audio.playing_index().is_some() && !self.audio.is_paused(),
             volume: self.volume,
             muted: self.muted_from.is_some(),
@@ -84,6 +94,7 @@ impl App {
             shuffle_seed: self.queue.seed(),
             repeat: self.repeat,
             cols: self.cols,
+            group_by: self.group_by,
         }
     }
 
@@ -91,10 +102,15 @@ impl App {
     /// same track and position, and restore the mixer and play modes. Anything
     /// that no longer exists (deleted playlist, removed track) degrades
     /// gracefully - at worst the app simply starts empty.
-    pub fn restore_session(&mut self, s: &Session) {
-        // Column choice applies whether or not a playlist comes back with
-        // the session.
+    ///
+    /// `force_paused` is `--start-paused`: the track loads without opening a
+    /// sound window, even when the session was playing when it was saved.
+    pub fn restore_session(&mut self, s: &Session, force_paused: bool) {
+        // Column and grouping choices apply whether or not a playlist comes
+        // back with the session.
         self.cols = s.cols;
+        self.group_by = s.group_by;
+        self.rebuild_view();
         let Some(name) = s.playlist.clone() else {
             return;
         };
@@ -118,14 +134,24 @@ impl App {
         };
         if let Some(i) = idx {
             if self.queue.jump_to(i).is_some() {
-                // A session that was paused loads paused: the paused flag is
-                // part of the play command, so the sink never opens a sound
-                // window before the user presses play.
-                self.start_current_with(|app| app.queue.current(), !s.was_playing);
-                if s.position_ms > 0 {
+                // A session that was paused - or a --start-paused launch -
+                // loads paused: the paused flag is part of the play command,
+                // so the sink never opens a sound window before the user
+                // presses play.
+                let paused = force_paused || !s.was_playing;
+                self.start_current_with(|app| app.queue.current(), paused);
+                // An older session may still carry a position for a station:
+                // a live stream has nothing to resume to, and seeking one
+                // would only draw a failure on startup.
+                let live = self
+                    .queue
+                    .current()
+                    .and_then(|i| self.playlist.tracks.get(i))
+                    .is_some_and(|t| t.is_stream());
+                if s.position_ms > 0 && !live {
                     self.audio.seek(Duration::from_millis(s.position_ms));
                 }
-                if !s.was_playing {
+                if paused {
                     self.status = format!("Resumed {name} - space to play");
                 } else {
                     self.status = format!("Resumed {name}");
@@ -188,7 +214,23 @@ impl App {
             return;
         }
         if self.repeat == RepeatMode::One {
+            // For a station this reconnects, which is what repeat-one means
+            // for a stream that is supposed to be infinite.
             self.start_current(|app| app.queue.current());
+            return;
+        }
+        // A live stream that reaches its end has dropped, not finished:
+        // silently skipping to the next track would treat a fixed radio
+        // commitment as disposable. Say so, and let the user reconnect.
+        if let Some(name) = self
+            .queue
+            .current()
+            .and_then(|i| self.playlist.tracks.get(i))
+            .filter(|t| t.is_stream())
+            .map(|t| t.display_title())
+        {
+            self.audio.stop();
+            self.status = format!("{name} stopped sending audio - press play to reconnect");
             return;
         }
         match self.queue.advance(self.repeat) {
@@ -228,6 +270,12 @@ impl App {
     /// The one place a seek happens: move the sink, tell the user, and bump
     /// the counter MPRIS watchers turn into a `Seeked` signal.
     pub(crate) fn seek_to(&mut self, t: Duration) {
+        // A live stream has no position to seek to: say so rather than
+        // pretend the gesture landed somewhere.
+        if self.current_track().is_some_and(|t| t.is_stream()) {
+            self.status = "Live radio cannot be seeked".into();
+            return;
+        }
         self.audio.seek(t);
         self.mpris_seeks += 1;
         self.status = format!("Seek {}", fmt_time(t));
@@ -379,7 +427,8 @@ impl App {
 
     // ------------------------------------------------------------- housekeeping
 
-    /// Pull worker events (track finished / decode failed) into state changes.
+    /// Pull worker events (track finished / decode failed / seek failed) into
+    /// state changes.
     pub fn tick(&mut self) {
         self.pump_probe();
         // Desktop commands first, then the snapshot out: one tick, one round.
@@ -404,39 +453,71 @@ impl App {
             self.error = None;
         }
         for ev in self.audio.poll_events() {
-            match ev {
-                Event::Finished { path } => {
-                    let Some(cur) = self.current_index() else {
-                        continue;
-                    };
-                    match self.playlist.tracks.get(cur) {
-                        Some(t) if t.path == path => self.on_track_finished(),
-                        _ => {}
-                    }
-                }
-                Event::DecodeFailed { path } => {
-                    // The worker no longer touches the playing index; clear it
-                    // here, but only when the track that failed to decode is
-                    // still the one the queue points at.
-                    let is_current = self
-                        .current_index()
-                        .and_then(|i| self.playlist.tracks.get(i))
-                        .is_some_and(|t| t.path == path);
-                    if is_current {
-                        self.audio.clear_playing_index();
-                    }
-                    let name = path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| path.display().to_string());
-                    self.error = Some(format!("cannot play {name} (unsupported or corrupt)"));
-                    self.status = "Stopped after a decode error".into();
-                }
-            }
+            self.handle_audio_event(ev);
         }
         // A short marker, so the status never crowds out the key hints.
         if self.dirty {
             self.status = format!("{}  *unsaved", trim_status(&self.status));
+        }
+    }
+
+    /// One worker event into state changes. Split out of `tick` so the
+    /// paths can be exercised without a sound card.
+    pub fn handle_audio_event(&mut self, ev: Event) {
+        match ev {
+            Event::Finished { path } => {
+                let Some(cur) = self.current_index() else {
+                    return;
+                };
+                match self.playlist.tracks.get(cur) {
+                    Some(t) if t.path == path => self.on_track_finished(),
+                    _ => {}
+                }
+            }
+            Event::DecodeFailed { path } => {
+                // The worker no longer touches the playing index; clear it
+                // here, but only when the track that failed to decode is
+                // still the one the queue points at.
+                let is_current = self
+                    .current_index()
+                    .and_then(|i| self.playlist.tracks.get(i))
+                    .is_some_and(|t| t.path == path);
+                if is_current {
+                    self.audio.clear_playing_index();
+                }
+                // A station that never connected is not "corrupt": say what
+                // actually happened, under the name the playlist gave it.
+                let (name, reason) = if crate::stream::is_stream(&path) {
+                    let station = self
+                        .playlist
+                        .tracks
+                        .iter()
+                        .find(|t| t.path == path)
+                        .map(|t| t.display_title())
+                        .unwrap_or_else(|| path.to_string_lossy().to_string());
+                    (station, String::from("station unreachable"))
+                } else {
+                    (
+                        path.file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.display().to_string()),
+                        String::from("unsupported or corrupt"),
+                    )
+                };
+                self.error = Some(format!("cannot play {name} ({reason})"));
+                self.status = "Stopped after a decode error".into();
+            }
+            Event::SeekFailed { path } => {
+                // The position stays where it was; only the silence about a
+                // seek that did not land is what this replaces.
+                let is_current = self
+                    .current_index()
+                    .and_then(|i| self.playlist.tracks.get(i))
+                    .is_some_and(|t| t.path == path);
+                if is_current {
+                    self.status = "Could not seek in this file".into();
+                }
+            }
         }
     }
 }

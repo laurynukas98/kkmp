@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::archive;
 use crate::audio::{Audio, Event, VIZ_BANDS};
 use crate::cover::Cover;
+use crate::m3u;
 use crate::playlist::{Playlist, RepeatMode};
 use crate::queue::{Queue, Step};
 use crate::scanner::{self, suggest_playlist_name};
@@ -163,6 +164,62 @@ impl Default for Cols {
     }
 }
 
+/// What the track lists group their rows by - the Tracks tab and Now
+/// Playing alike. Saved in the session like the column choices, so the view
+/// survives a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum GroupBy {
+    #[default]
+    Off,
+    Artist,
+    Album,
+    Year,
+}
+
+impl GroupBy {
+    pub const ALL: [GroupBy; 4] = [GroupBy::Off, GroupBy::Artist, GroupBy::Album, GroupBy::Year];
+
+    /// The word used by `:group` and the menu labels.
+    pub fn label(&self) -> &'static str {
+        match self {
+            GroupBy::Off => "off",
+            GroupBy::Artist => "artist",
+            GroupBy::Album => "album",
+            GroupBy::Year => "year",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<GroupBy> {
+        match word.to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(GroupBy::Off),
+            "artist" => Some(GroupBy::Artist),
+            "album" => Some(GroupBy::Album),
+            "year" => Some(GroupBy::Year),
+            _ => None,
+        }
+    }
+}
+
+/// One row of a track list's *display* list (Tracks or Now Playing): either
+/// a track (its index in the playlist behind it) or a separator header
+/// between groups. Selection, clicks and scroll offsets all index this list;
+/// `App::rows` stays the filtered track-index list underneath.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewRow {
+    Track(usize),
+    Header(String),
+}
+
+impl ViewRow {
+    /// The track behind this row, if it is one.
+    pub fn track(&self) -> Option<usize> {
+        match self {
+            ViewRow::Track(i) => Some(*i),
+            ViewRow::Header(_) => None,
+        }
+    }
+}
+
 impl Cols {
     pub fn visible(&self, c: Col) -> bool {
         match c {
@@ -253,12 +310,19 @@ pub struct App {
     /// promotes it to the live playback context. `None` in the common case,
     /// where Tracks simply shows (and edits) the playlist that is playing.
     pub browse: Option<Playlist>,
-    /// Selection of the Now Playing tab: a row into the *live* playlist
-    /// (unfiltered), independent of what the Tracks tab has selected.
+    /// Selection of the Now Playing tab: a row of `now_view`, independent
+    /// of what the Tracks tab has selected.
     pub now_state: ListState,
     pub filter: String,
     /// Visible playlist indices for the current filter (row -> playlist index).
     pub rows: Vec<usize>,
+    /// The Tracks tab as drawn: `rows` in display order, with a separator
+    /// header before each group when `group_by` is not Off.
+    pub view: Vec<ViewRow>,
+    /// The Now Playing tab as drawn: the whole live playlist in display
+    /// order - never filtered, grouped by the same `group_by` choice.
+    pub now_view: Vec<ViewRow>,
+    pub group_by: GroupBy,
 
     pub repeat: RepeatMode,
     pub volume: f32,
@@ -274,6 +338,9 @@ pub struct App {
     pub dirty: bool,
     pub quit: bool,
     pub help: bool,
+    /// How far down the help overlay is scrolled; the overlay is taller than
+    /// most terminals, so it scrolls instead of cutting itself off.
+    pub help_offset: u16,
     pub show_path: bool,
     /// The open track context menu, if any.
     pub menu: Option<Menu>,
@@ -344,6 +411,9 @@ impl App {
             now_state: ListState::default(),
             filter: String::new(),
             rows: Vec::new(),
+            view: Vec::new(),
+            now_view: Vec::new(),
+            group_by: GroupBy::default(),
             repeat: RepeatMode::Off,
             volume: 1.0,
             muted_from: None,
@@ -362,6 +432,7 @@ impl App {
             mpris_seeks: 0,
             quit: false,
             help: false,
+            help_offset: 0,
             show_path: false,
             seed,
             probe,
@@ -394,16 +465,18 @@ impl App {
             return;
         }
         self.cancel_probe();
+        // Workers read a snapshot of the tracks; indices address it. The queue
+        // keeps the same snapshot so results are only applied while their
+        // index still addresses the same file.
+        let tracks = Arc::new(self.visible().tracks.clone());
         self.probe_queue = Some(ProbeQueue {
             cursor: 0,
             total,
             updated: 0,
             start: std::time::Instant::now(),
             to_browse: self.browsing(),
+            snapshot: tracks.clone(),
         });
-        // Workers read a snapshot of the tracks; indices address it - and, as
-        // long as nothing is removed mid-pass, the live playlist.
-        let tracks = Arc::new(self.visible().tracks.clone());
         // Cue-sheet pseudo-tracks of one image share an entry: probing the
         // image once serves them all, instead of decompressing it per track.
         let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -472,9 +545,21 @@ impl App {
                 match p.rx.try_recv() {
                     Ok(ProbeMsg::Hit(i, info)) => {
                         q.cursor += 1;
-                        if let Some(t) = self.visible_mut().tracks.get_mut(i) {
-                            if scanner::apply_probe_info(t, &info) {
-                                q.updated += 1;
+                        // The workers index the snapshot taken when the pass
+                        // started; apply only while that index still points
+                        // at the same file.
+                        let same_file = q
+                            .snapshot
+                            .get(i)
+                            .zip(self.visible().tracks.get(i))
+                            .is_some_and(|(was, now)| {
+                                was.path == now.path && was.entry == now.entry
+                            });
+                        if same_file {
+                            if let Some(t) = self.visible_mut().tracks.get_mut(i) {
+                                if scanner::apply_probe_info(t, &info) {
+                                    q.updated += 1;
+                                }
                             }
                         }
                     }
@@ -568,12 +653,36 @@ impl App {
     pub fn selected_track(&self) -> Option<usize> {
         self.track_state
             .selected()
-            .and_then(|row| self.rows.get(row))
-            .copied()
+            .and_then(|row| self.view.get(row))
+            .and_then(|r| r.track())
+    }
+
+    /// The track the Now Playing selection names, through `now_view`.
+    pub fn selected_now_track(&self) -> Option<usize> {
+        self.now_state
+            .selected()
+            .and_then(|row| self.now_view.get(row))
+            .and_then(|r| r.track())
     }
 
     pub fn row_of(&self, track_index: usize) -> Option<usize> {
-        self.rows.iter().position(|&i| i == track_index)
+        self.view
+            .iter()
+            .position(|r| r.track() == Some(track_index))
+    }
+
+    /// The `now_view` row a track sits at, if the list shows it.
+    pub fn now_row_of(&self, track_index: usize) -> Option<usize> {
+        self.now_view
+            .iter()
+            .position(|r| r.track() == Some(track_index))
+    }
+
+    /// The nearest selectable row in `forward`'s direction from `row`:
+    /// separators are drawn but never selected. None when there is no track
+    /// row in that direction (e.g. stepping up past the first group header).
+    pub fn snap_to_track(&self, row: usize, forward: bool) -> Option<usize> {
+        snap_row_in(&self.view, row, forward)
     }
 
     pub fn total_duration(&self) -> Duration {
@@ -612,11 +721,101 @@ impl App {
                 .map(|(i, _)| i)
                 .collect()
         };
+        self.rebuild_view();
+        self.rebuild_now_view();
         let sel = self.track_state.selected().unwrap_or(0);
-        if self.rows.is_empty() {
+        if self.view.is_empty() {
             self.track_state.select(None);
         } else {
-            self.track_state.select(Some(sel.min(self.rows.len() - 1)));
+            // Clamp into the display list, then off any separator row: the
+            // selection must always name a track.
+            let mut row = sel.min(self.view.len() - 1);
+            row = self.snap_to_track(row, true).unwrap_or(row);
+            self.track_state.select(Some(row));
+        }
+        // The Now Playing selection names a row of `now_view` too, which a
+        // grouping change or a smaller playlist can have moved. Only an
+        // existing selection is clamped - an untouched one stays untouched.
+        if let Some(sel) = self.now_state.selected() {
+            if self.now_view.is_empty() {
+                self.now_state.select(None);
+            } else {
+                let mut row = sel.min(self.now_view.len() - 1);
+                row = snap_row_in(&self.now_view, row, true).unwrap_or(row);
+                self.now_state.select(Some(row));
+            }
+        }
+    }
+
+    /// Rebuild the display list from `rows`: in display order, with a
+    /// separator header before each group when `group_by` is not Off. Grouping
+    /// sorts the filtered rows by their key; the sort is stable, so tracks
+    /// keep their relative order inside a group.
+    pub fn rebuild_view(&mut self) {
+        let tracks = &self.visible().tracks;
+        let mut order: Vec<usize> = self.rows.clone();
+        self.sort_by_group(tracks, &mut order);
+        let view = self.grouped_rows(tracks, &order);
+        self.view = view;
+    }
+
+    /// Rebuild the Now Playing display list: the same grouping rules as the
+    /// Tracks tab over the whole live playlist. Never filtered - Now Playing
+    /// shows the queue that is playing, whatever the Tracks tab browses.
+    pub fn rebuild_now_view(&mut self) {
+        let tracks = &self.playlist.tracks;
+        let mut order: Vec<usize> = (0..tracks.len()).collect();
+        self.sort_by_group(tracks, &mut order);
+        let view = self.grouped_rows(tracks, &order);
+        self.now_view = view;
+    }
+
+    /// Stable-sort track indices by their grouping key; a no-op while
+    /// grouping is off.
+    fn sort_by_group(&self, tracks: &[Track], order: &mut [usize]) {
+        if self.group_by != GroupBy::Off {
+            order.sort_by(|a, b| {
+                self.group_key(&tracks[*a])
+                    .to_lowercase()
+                    .cmp(&self.group_key(&tracks[*b]).to_lowercase())
+            });
+        }
+    }
+
+    /// The display rows for `order` (track indices in display order): a
+    /// separator before each group when grouping is on, plain track rows
+    /// otherwise.
+    fn grouped_rows(&self, tracks: &[Track], order: &[usize]) -> Vec<ViewRow> {
+        let mut view = Vec::with_capacity(order.len());
+        let mut last: Option<String> = None;
+        for i in order {
+            if self.group_by != GroupBy::Off {
+                let key = self.group_key(&tracks[*i]);
+                if last.as_deref() != Some(key.as_str()) {
+                    view.push(ViewRow::Header(key.clone()));
+                    last = Some(key);
+                }
+            }
+            view.push(ViewRow::Track(*i));
+        }
+        view
+    }
+
+    /// The grouping key of one track: the value the separator shows.
+    fn group_key(&self, t: &Track) -> String {
+        match self.group_by {
+            GroupBy::Off => String::new(),
+            GroupBy::Artist => t.display_artist(),
+            GroupBy::Album => t
+                .album
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Unknown album".to_string()),
+            GroupBy::Year => t
+                .year
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Unknown year".to_string()),
         }
     }
 
@@ -624,7 +823,9 @@ impl App {
     /// live playlist, its selection too) to the track that is playing.
     pub fn sync_selection_to_now_playing(&mut self) {
         if let Some(cur) = self.current_index() {
-            self.now_state.select(Some(cur));
+            if let Some(row) = self.now_row_of(cur) {
+                self.now_state.select(Some(row));
+            }
             if self.browse.is_none() {
                 if let Some(row) = self.row_of(cur) {
                     self.track_state.select(Some(row));
@@ -634,18 +835,67 @@ impl App {
     }
 }
 
+/// `App::snap_to_track` over any display list: the nearest row that names a
+/// track in `forward`'s direction from `row`.
+fn snap_row_in(view: &[ViewRow], row: usize, forward: bool) -> Option<usize> {
+    if view.get(row).map(|r| r.track().is_some()) == Some(true) {
+        return Some(row);
+    }
+    if forward {
+        (row..view.len()).find(|r| view[*r].track().is_some())
+    } else {
+        (0..=row).rev().find(|r| view[*r].track().is_some())
+    }
+}
+
+/// One keypress / wheel notch of list scrolling: step from `cur` to the
+/// clamped `next`, then over any separators - they are drawn but never
+/// selected. At a boundary the clamp can land on a separator with no track
+/// behind it in that direction (row 0 of a grouped list is one); the first
+/// track on the other side of it is then the nearest one.
+fn step_row(view: &[ViewRow], cur: usize, next: usize, delta: i32) -> usize {
+    let forward = delta >= 0;
+    snap_row_in(view, next, forward)
+        .or_else(|| snap_row_in(view, next, !forward))
+        .unwrap_or(cur)
+}
+
+/// Puts the terminal back the way it was, however `run_tui` ends.
+///
+/// Teardown written out at the end of the event loop is skipped when a
+/// panic unwinds through it - and so are the `?` paths taken after setup
+/// succeeds: the shell the person lands back in would keep raw mode, the
+/// alternate screen and the mouse capture. Drop runs on every exit path.
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let mut out = std::io::stdout();
+        // Back to the plain title instead of a stale song title; terminals
+        // that do not understand a command simply ignore it.
+        let _ = crossterm::execute!(
+            out,
+            crossterm::event::DisableMouseCapture,
+            crossterm::terminal::LeaveAlternateScreen,
+            crossterm::terminal::SetTitle("kkmp".to_string())
+        );
+    }
+}
+
 /// The blocking event loop: terminal setup, redraw scheduling, key dispatch,
 /// and teardown (including stopping audio).
 pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
-    use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event as CEvent};
+    use crossterm::event::{self, EnableMouseCapture, Event as CEvent};
     use crossterm::execute;
-    use crossterm::terminal::{
-        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle,
-    };
+    use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen, SetTitle};
     use ratatui::backend::CrosstermBackend;
     use ratatui::Terminal;
 
     enable_raw_mode().map_err(crate::error::Error::Io)?;
+    // From here on, every exit path - a `?`, the quit key, a panic - puts
+    // the terminal back; see TerminalGuard.
+    let _guard = TerminalGuard;
     let mut out = std::io::stdout();
     execute!(out, EnterAlternateScreen).map_err(crate::error::Error::Io)?;
     // Mouse capture: clicks, drags and the wheel. Terminals that do not
@@ -690,8 +940,9 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
                 app.adopt_startup(&path, tracks, st.new_playlist.as_deref());
             }
         }
-        if st.resumed && !st.paused {
-            // restore_session already picked the track, position and state.
+        if st.resumed {
+            // restore_session already picked the track, position and state,
+            // --start-paused included.
         } else if !st.paused && !app.playlist.is_empty() {
             app.play_selected();
         } else if st.paused {
@@ -759,13 +1010,9 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
     // Final save, unconditionally: the quit key may have changed things in
     // the last few seconds since the periodic one.
     session::save(&session_path, &app.session());
-
-    disable_raw_mode().ok();
-    execute!(std::io::stdout(), DisableMouseCapture).ok();
-    execute!(std::io::stdout(), LeaveAlternateScreen).ok();
-    // Leave the terminal back at its plain name instead of a stale song title.
-    execute!(std::io::stdout(), SetTitle("kkmp".to_string())).ok();
     app.audio.stop();
+    // The terminal guard restores raw mode, the alternate screen and the
+    // mouse capture on the way out, panic included.
     result
 }
 
@@ -803,6 +1050,10 @@ pub struct ProbeQueue {
     pub start: std::time::Instant,
     /// The pass belongs to a browsed copy rather than the live playlist.
     pub to_browse: bool,
+    /// The track snapshot the workers read. A result is applied only while
+    /// its index still addresses the same file, so a removal or a sort
+    /// during the pass cannot land tags on an unrelated track.
+    pub snapshot: std::sync::Arc<Vec<Track>>,
 }
 
 fn trim_status(s: &str) -> &str {
@@ -832,5 +1083,22 @@ pub fn fmt_duration_long(d: Duration) -> String {
         (0, 0) => format!("{}s", total % 60),
         (0, _) => format!("{m}m {}s", total % 60),
         _ => format!("{h}h {m:02}m"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TerminalGuard;
+
+    /// The guard's cleanup must not panic even when the terminal calls all
+    /// fail (no tty under the test harness): a Drop that panics while a
+    /// panic is unwinding would abort the process instead of restoring
+    /// anything.
+    #[test]
+    fn the_terminal_guard_survives_a_headless_drop() {
+        let guard = TerminalGuard;
+        // Dropping here is the whole test: if cleanup panicked, this would
+        // take the test down with it.
+        drop(guard);
     }
 }

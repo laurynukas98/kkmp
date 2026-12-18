@@ -6,7 +6,7 @@ use std::time::Duration;
 
 mod helpers;
 
-use music_player::app::{App, Mode, Tab};
+use music_player::app::{App, GroupBy, Mode, Tab, ViewRow};
 use music_player::playlist::RepeatMode;
 use music_player::queue::{Queue, Step};
 
@@ -789,14 +789,14 @@ fn click(col: u16, row: u16) -> crossterm::event::MouseEvent {
 fn mouse_clicks_select_and_a_double_click_plays() {
     let mut a = loaded("mouse-select");
     draw_hits(&mut a);
-    assert!(a.on_mouse(click(50, 5)));
+    assert!(a.on_mouse(click(50, 6)));
     assert_eq!(a.track_state.selected(), Some(0));
     // A single click elsewhere only moves the selection.
-    assert!(a.on_mouse(click(50, 6)));
+    assert!(a.on_mouse(click(50, 7)));
     assert_eq!(a.track_state.selected(), Some(1));
     assert_eq!(a.audio.playing_index(), None);
     // The second click on the same row activates it.
-    assert!(a.on_mouse(click(50, 6)));
+    assert!(a.on_mouse(click(50, 7)));
     assert!(a.audio.playing_index().is_some());
 }
 
@@ -851,10 +851,10 @@ fn mouse_moved_events_track_the_hovered_row() {
     let mut a = app("mouse-hover", 5);
     draw_hits(&mut a);
     let moved = |col: u16, row: u16| mouse(crossterm::event::MouseEventKind::Moved, col, row);
-    assert!(a.on_mouse(moved(50, 5)), "first hover change repaints");
+    assert!(a.on_mouse(moved(50, 6)), "first hover change repaints");
     assert_eq!(a.hover, Some(Hit::TrackRow(0)));
-    assert!(!a.on_mouse(moved(50, 5)), "same cell does not repaint");
-    assert!(a.on_mouse(moved(50, 6)));
+    assert!(!a.on_mouse(moved(50, 6)), "same cell does not repaint");
+    assert!(a.on_mouse(moved(50, 7)));
     assert_eq!(a.hover, Some(Hit::TrackRow(1)));
 }
 
@@ -997,7 +997,7 @@ fn session_roundtrip_resumes_the_same_track_and_modes() {
         10,
     );
     let loaded = music_player::session::load(&session_path).expect("session saved");
-    b.restore_session(&loaded);
+    b.restore_session(&loaded, false);
 
     assert_eq!(b.active, "Road Trip");
     assert_eq!(b.current_index(), Some(1), "resume on the same track");
@@ -1037,12 +1037,44 @@ fn session_saved_while_paused_restores_paused() {
         4,
         10,
     );
-    b.restore_session(&music_player::session::load(&session_path).unwrap());
+    b.restore_session(&music_player::session::load(&session_path).unwrap(), false);
     assert_eq!(b.current_index(), Some(0));
     assert!(
         b.audio.is_paused(),
         "reopening a paused session must not blast the room"
     );
+}
+
+#[test]
+fn start_paused_beats_a_session_that_was_playing() {
+    let _serial = helpers::audio_lock();
+    let (dir, store) = session_fixture("session-start-paused");
+    let session_path = music_player::session::path_for(store.dir());
+
+    let mut a = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        42,
+        false,
+        4,
+        10,
+    );
+    a.open_playlist("Road Trip");
+    a.play_selected();
+    assert!(a.session().was_playing);
+    music_player::session::save(&session_path, &a.session());
+
+    // Relaunching with --start-paused must load the track without opening a
+    // sound window, whatever the session said.
+    let mut b = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        42,
+        false,
+        4,
+        10,
+    );
+    b.restore_session(&music_player::session::load(&session_path).unwrap(), true);
+    assert_eq!(b.current_index(), Some(0), "the track still comes back");
+    assert!(b.audio.is_paused(), "--start-paused wins over was_playing");
 }
 
 #[test]
@@ -1060,7 +1092,7 @@ fn session_for_a_deleted_playlist_degrades_to_an_empty_start() {
         track_index: Some(3),
         ..Default::default()
     };
-    b.restore_session(&s);
+    b.restore_session(&s, false);
     assert!(b.playlist.is_empty(), "no panic, just nothing to resume");
 
     // And a session pointing at a track that was removed from the playlist.
@@ -1069,7 +1101,7 @@ fn session_for_a_deleted_playlist_degrades_to_an_empty_start() {
         track_index: Some(99),
         ..Default::default()
     };
-    b.restore_session(&s);
+    b.restore_session(&s, false);
     assert_eq!(b.active, "Road Trip", "the playlist still opens");
     assert!(
         b.audio.playing_index().is_none(),
@@ -1177,7 +1209,7 @@ fn right_click_opens_and_the_mouse_can_use_the_menu() {
     let right = mouse(
         crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
         50,
-        6,
+        7,
     );
     assert!(a.on_mouse(right));
     let m = a
@@ -1197,7 +1229,7 @@ fn right_click_opens_and_the_mouse_can_use_the_menu() {
     // A redraw registers the popup's hit rects; clicking its first entry
     // ("Remove from playlist") removes the track.
     draw_hits(&mut a);
-    assert!(a.on_mouse(click(52, 8)));
+    assert!(a.on_mouse(click(52, 9)));
     assert!(a.menu.is_none(), "activating an entry closes the menu");
     assert_eq!(a.playlist.len(), 2);
 
@@ -1207,7 +1239,7 @@ fn right_click_opens_and_the_mouse_can_use_the_menu() {
     a.on_mouse(mouse(
         crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
         50,
-        5,
+        6,
     ));
     assert!(a.menu.is_some());
     assert!(a.on_mouse(click(50, 15)));
@@ -1420,17 +1452,23 @@ fn the_column_choice_survives_a_restart() {
     let mut a = app_in(&dir, 2);
     a.cols.year = true;
     a.cols.album = true;
+    a.group_by = GroupBy::Album;
     let path = music_player::session::path_for(&dir.join("cfg"));
     music_player::session::save(&path, &a.session());
 
     let mut b = app_in(&dir, 2);
     assert!(!b.cols.year, "a fresh app starts on the default columns");
-    b.restore_session(&music_player::session::load(&path).unwrap());
+    b.restore_session(&music_player::session::load(&path).unwrap(), false);
     assert!(
         b.cols.year && b.cols.album,
         "the choice comes back with the session"
     );
     assert!(!b.cols.format, "untouched columns stay at their default");
+    assert_eq!(
+        b.group_by,
+        GroupBy::Album,
+        "the grouping choice comes back too"
+    );
 }
 
 #[test]
@@ -1485,6 +1523,43 @@ fn threaded_probe_pass_fills_metadata() {
         tracks.iter().all(|t| t.duration_ms.is_some()),
         "every track got its duration from the worker pool"
     );
+}
+
+#[test]
+fn a_removal_mid_probe_never_lands_tags_on_another_track() {
+    let dir = fixture("probe-midpass");
+    for i in 0..40 {
+        helpers::write_wav(&dir.join(format!("t{i}.wav")), 0.5);
+    }
+    let mut a = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        1,
+        true,
+        3,
+        10,
+    );
+    a.add_folder(&dir);
+    // Yank a track before any result is read: every index after it shifts by
+    // one, so the in-flight results now point at different files.
+    a.remove_track(5, true);
+    for _ in 0..2000 {
+        a.tick();
+        if !a.probe_running() {
+            break;
+        }
+    }
+    assert!(!a.probe_running(), "the metadata pass must finish");
+    // Nothing may land on a track whose file it was not probed for: every
+    // index after the removal shifted by one, so those in-flight results
+    // must be dropped rather than written onto an unrelated track. (Whether
+    // the earlier results still land depends on worker timing, so only the
+    // shifted half is asserted.)
+    for (i, t) in a.playlist.tracks.iter().enumerate().skip(5) {
+        assert_eq!(
+            t.duration_ms, None,
+            "track {i} must not inherit another file's metadata"
+        );
+    }
 }
 
 #[test]
@@ -1968,6 +2043,434 @@ fn declining_the_playlist_delete_prompt_changes_nothing() {
     assert!(a.store.load("Beta").is_ok());
 }
 
+/// Type a `:command` and submit it, exactly like a user would.
+fn command(a: &mut App, text: &str) {
+    a.on_key(key(KeyCode::Char(':')));
+    for c in text.chars() {
+        a.on_key(key(KeyCode::Char(c)));
+    }
+    a.on_key(key(KeyCode::Enter));
+}
+
+#[test]
+fn deleting_an_unknown_playlist_reports_instead_of_prompting() {
+    let mut a = two_playlists("delete-ghost");
+    command(&mut a, "delete Ghost");
+    assert_eq!(a.confirm_remove, None, "there is nothing to confirm");
+    let err = a.error.clone().unwrap_or_default();
+    assert!(err.contains("Ghost"), "the name is echoed back: {err:?}");
+    assert_eq!(a.playlist_names.len(), 2);
+}
+
+#[test]
+fn restart_when_nothing_is_playing_says_so() {
+    let mut a = loaded("restart-idle");
+    command(&mut a, "restart");
+    assert_eq!(
+        a.error.clone().unwrap_or_default(),
+        "nothing is playing",
+        "an idle restart must say so, not seek into the void"
+    );
+
+    // While playing it rewinds to the start instead.
+    a.audio.set_playing_index(0);
+    command(&mut a, "restart");
+    assert_eq!(a.status, "Seek 0:00", "the position really moved back");
+}
+
+#[test]
+fn the_playlists_tab_has_the_same_jump_keys_as_the_other_lists() {
+    let mut a = two_playlists("jump-keys");
+    for i in 0..12 {
+        save_other(&mut a, &format!("extra-{i}"), 1);
+    }
+    a.tab = Tab::Playlists;
+    assert_eq!(a.playlist_names.len(), 14);
+
+    a.playlists_state.select(Some(0));
+    a.on_key(key(KeyCode::Char('G')));
+    assert_eq!(
+        a.playlists_state.selected(),
+        Some(13),
+        "G jumps to the last"
+    );
+    a.on_key(key(KeyCode::Char('g')));
+    assert_eq!(
+        a.playlists_state.selected(),
+        Some(0),
+        "g jumps to the first"
+    );
+    a.on_key(key(KeyCode::PageDown));
+    assert_eq!(
+        a.playlists_state.selected(),
+        Some(10),
+        "PageDown steps a screen"
+    );
+    a.on_key(key(KeyCode::PageUp));
+    assert_eq!(a.playlists_state.selected(), Some(0));
+}
+
+#[test]
+fn the_help_overlay_scrolls_instead_of_cutting_off() {
+    let mut a = loaded("help-scroll");
+    a.on_key(key(KeyCode::Char('?')));
+    assert!(a.help);
+    assert_eq!(a.help_offset, 0, "opening starts at the top");
+
+    a.on_key(key(KeyCode::Char('j')));
+    assert_eq!(a.help_offset, 1, "j scrolls the overlay");
+    a.on_key(key(KeyCode::Char('k')));
+    a.on_key(key(KeyCode::Char('k')));
+    assert_eq!(a.help_offset, 0, "the top clamps at zero");
+    a.on_key(key(KeyCode::Char('G')));
+    assert_eq!(a.help_offset, u16::MAX, "G jumps to the end");
+    a.on_key(key(KeyCode::Char('g')));
+    assert_eq!(a.help_offset, 0);
+
+    // The list behind the overlay must not move while it scrolls.
+    let before = a.track_state.selected();
+    a.on_key(key(KeyCode::Char('j')));
+    assert_eq!(a.track_state.selected(), before);
+
+    // Reopening through a command starts at the top again.
+    a.help_offset = 7;
+    command(&mut a, "help");
+    assert_eq!(a.help_offset, 0, ":help reopens at the top");
+}
+
+/// An app whose tracks carry tags, so grouping has something to group by:
+/// two Alpha tracks, one Beta, one Gamma.
+fn tagged_app(name: &str) -> App {
+    let mut a = app(name, 0);
+    let rows = [
+        ("Beta Two", "Beta", "Album X", "2020"),
+        ("Alpha One", "Alpha", "Album Y", "2021"),
+        ("Alpha Two", "Alpha", "Album Y", "2021"),
+        ("Gamma Three", "Gamma", "Album Z", "2019"),
+    ];
+    for (title, artist, album, year) in rows {
+        let mut t = music_player::track::Track::new(Path::new(&format!("/fake/{title}.mp3")));
+        t.title = Some(title.into());
+        t.artist = Some(artist.into());
+        t.album = Some(album.into());
+        t.year = Some(year.into());
+        a.playlist.add(t);
+        a.queue.note_added();
+    }
+    a.rebuild_rows();
+    a
+}
+
+/// The separator labels of a display list, in order.
+fn headers_in(view: &[ViewRow]) -> Vec<String> {
+    view.iter()
+        .filter_map(|r| match r {
+            ViewRow::Header(s) => Some(s.clone()),
+            ViewRow::Track(_) => None,
+        })
+        .collect()
+}
+
+/// The separator labels of the Tracks tab's display list, in order.
+fn headers(a: &App) -> Vec<String> {
+    headers_in(&a.view)
+}
+
+#[test]
+fn grouping_separates_the_list_by_artist() {
+    let mut a = tagged_app("group-artist");
+    // Off by default: one row per track, no separators.
+    assert_eq!(a.view.len(), 4);
+    assert!(a.view.iter().all(|r| r.track().is_some()));
+
+    a.group_by = GroupBy::Artist;
+    a.rebuild_rows();
+    // Sorted by artist; stable inside a group; one separator per group.
+    assert_eq!(headers(&a), vec!["Alpha", "Beta", "Gamma"]);
+    assert_eq!(a.view.len(), 7, "4 tracks + 3 separators");
+    // The track behind the first row is an Alpha track, whatever its old
+    // position was: grouping is a view, the playlist order is untouched.
+    let first = a.view[1].track().unwrap();
+    assert_eq!(
+        a.visible().tracks[first].display_title(),
+        "Alpha One",
+        "the first group starts with the first track in stable order"
+    );
+}
+
+#[test]
+fn grouping_by_album_and_year_labels_each_group() {
+    let mut a = tagged_app("group-album");
+    a.group_by = GroupBy::Album;
+    a.rebuild_rows();
+    assert_eq!(headers(&a), vec!["Album X", "Album Y", "Album Z"]);
+
+    a.group_by = GroupBy::Year;
+    a.rebuild_rows();
+    assert_eq!(headers(&a), vec!["2019", "2020", "2021"]);
+}
+
+#[test]
+fn selection_steps_over_separators() {
+    let mut a = tagged_app("group-skip");
+    a.group_by = GroupBy::Artist;
+    a.rebuild_rows();
+    // view: [H Alpha, T, T, H Beta, T, H Gamma, T]
+    assert_eq!(
+        a.track_state.selected(),
+        Some(1),
+        "a selection that lands on a separator snaps to its first track"
+    );
+
+    a.on_key(key(KeyCode::Char('j')));
+    assert_eq!(
+        a.track_state.selected(),
+        Some(2),
+        "down stays inside the group"
+    );
+    a.on_key(key(KeyCode::Char('j')));
+    assert_eq!(
+        a.track_state.selected(),
+        Some(4),
+        "down steps over the separator"
+    );
+    a.on_key(key(KeyCode::Char('k')));
+    assert_eq!(a.track_state.selected(), Some(2));
+    a.on_key(key(KeyCode::Char('k')));
+    assert_eq!(a.track_state.selected(), Some(1), "up steps back over it");
+    a.on_key(key(KeyCode::Char('k')));
+    assert_eq!(
+        a.track_state.selected(),
+        Some(1),
+        "the first track is as far up as it goes"
+    );
+}
+
+#[test]
+fn moving_within_a_group_swaps_neighbours_and_follows_the_track() {
+    let mut a = tagged_app("group-move");
+    a.group_by = GroupBy::Artist;
+    a.rebuild_rows();
+    // view: [H Alpha, T(Alpha One), T(Alpha Two), H Beta, T(Beta Two), H Gamma, T(Gamma)]
+    a.track_state.select(Some(1));
+    let moved_title = a.visible().tracks[a.selected_track().unwrap()].display_title();
+    assert_eq!(moved_title, "Alpha One");
+    a.on_key(key(KeyCode::Char('d')));
+    // Alpha Two takes its place; the selection follows Alpha One down to its
+    // new position.
+    let row = a.track_state.selected().unwrap();
+    assert_eq!(row, 2, "the selection moved down with the track");
+    assert_eq!(
+        a.visible().tracks[a.view[row].track().unwrap()].display_title(),
+        "Alpha One"
+    );
+    // From the group's end, moving down does nothing but say so.
+    a.on_key(key(KeyCode::Char('d')));
+    assert_eq!(
+        a.track_state.selected(),
+        Some(row),
+        "stays at the group end"
+    );
+    assert_eq!(a.status, "Already at the end of the group");
+}
+
+#[test]
+fn the_group_command_switches_the_view_and_says_so() {
+    let mut a = tagged_app("group-command");
+    command(&mut a, "group artist");
+    assert_eq!(a.group_by, GroupBy::Artist);
+    assert_eq!(headers(&a), vec!["Alpha", "Beta", "Gamma"]);
+    assert_eq!(a.status, "Grouped by artist");
+
+    command(&mut a, "group off");
+    assert_eq!(a.group_by, GroupBy::Off);
+    assert!(a.view.iter().all(|r| r.track().is_some()));
+    assert_eq!(a.status, "Grouping off");
+
+    // A mode that does not exist is reported, not silently accepted.
+    command(&mut a, "group genre");
+    assert_eq!(
+        a.error.as_deref(),
+        Some("group takes off|artist|album|year, got genre")
+    );
+    assert_eq!(a.group_by, GroupBy::Off, "a bad mode changes nothing");
+
+    // A bare :group asks for its argument instead of guessing.
+    command(&mut a, "group");
+    assert_eq!(a.error.as_deref(), Some(":group needs an argument"));
+}
+
+#[test]
+fn the_now_playing_view_groups_like_the_tracks_view() {
+    let mut a = tagged_app("now-group");
+    // Flat until grouping is asked for.
+    assert_eq!(a.now_view.len(), 4);
+    assert!(a.now_view.iter().all(|r| r.track().is_some()));
+
+    a.set_grouping(GroupBy::Artist);
+    assert_eq!(headers_in(&a.now_view), vec!["Alpha", "Beta", "Gamma"]);
+    assert_eq!(a.now_view.len(), 7, "4 tracks + 3 separators");
+
+    // Turning it off again flattens the list.
+    command(&mut a, "group off");
+    assert!(a.now_view.iter().all(|r| r.track().is_some()));
+}
+
+#[test]
+fn the_now_playing_selection_names_a_view_row() {
+    let mut a = tagged_app("now-sel");
+    a.set_grouping(GroupBy::Artist);
+    // Track 0 is Beta Two: its row sits under the Beta separator, not at
+    // playlist position 0. The selection must name the row, and the track
+    // behind it must survive the round trip.
+    a.queue.jump_to(0);
+    a.sync_selection_to_now_playing();
+    let row = a.now_state.selected().expect("a selection");
+    assert_eq!(a.selected_now_track(), Some(0));
+    assert!(matches!(a.now_view[row], ViewRow::Track(0)));
+    assert_eq!(a.now_row_of(0), Some(row));
+}
+
+#[test]
+fn moving_on_the_now_playing_tab_stays_inside_the_group() {
+    let mut a = tagged_app("now-move");
+    a.set_grouping(GroupBy::Artist);
+    // Rows: [H(Alpha), T1, T2, H(Beta), T0, H(Gamma), T3]; the selection
+    // sits on Alpha One.
+    a.now_state.select(Some(1));
+    assert_eq!(a.selected_now_track(), Some(1));
+    a.move_selected(1, true);
+    // Alpha One and Alpha Two swapped inside the Alpha group...
+    assert_eq!(a.playlist.tracks[1].display_title(), "Alpha Two");
+    assert_eq!(a.playlist.tracks[2].display_title(), "Alpha One");
+    // ...and the selection followed the track it swapped with.
+    assert_eq!(a.selected_now_track(), Some(2));
+
+    // At the first track of a group, moving up does nothing but say so.
+    a.now_state.select(Some(1));
+    a.move_selected(-1, true);
+    assert_eq!(a.status, "Already at the end of the group");
+    assert_eq!(a.selected_now_track(), Some(1), "nothing moved");
+}
+
+#[test]
+fn stepping_to_the_top_of_a_grouped_list_lands_on_the_first_track() {
+    let mut a = tagged_app("group-top");
+    a.set_grouping(GroupBy::Artist);
+    // Row 0 is the first separator: a plain clamp would land the selection
+    // on it and scrolling would stop there.
+    a.track_state.select(Some(a.view.len() - 1));
+    a.scroll_list(-10_000);
+    assert_eq!(
+        a.track_state.selected(),
+        Some(1),
+        "the first track, not its separator"
+    );
+
+    a.tab = Tab::NowPlaying;
+    a.now_state.select(Some(a.now_view.len() - 1));
+    a.scroll_list(-10_000);
+    assert_eq!(a.now_state.selected(), Some(1));
+}
+
+#[test]
+fn the_header_menu_offers_the_grouping_choices() {
+    let dir = fixture("group-menu");
+    let mut a = app_in(&dir, 3);
+    draw_hits(&mut a);
+
+    let (x, y) = find_hit(&a, |h| matches!(h, Hit::Header)).expect("header is a hit target");
+    a.on_mouse(right_click(x, y));
+    let menu = a.menu.as_ref().unwrap();
+    assert_eq!(menu.kind, music_player::app::MenuKind::Cols);
+    // The seven columns first, then the four grouping choices.
+    assert_eq!(a.menu_len(), 7 + 4);
+
+    // Entry 9 is "Group: Album" (7: off, 8: artist, 9: album, 10: year).
+    draw_hits(&mut a);
+    let (xx, yy) = find_hit(&a, |h| matches!(h, Hit::MenuEntry(9))).expect("album entry");
+    a.on_mouse(right_click(xx, yy));
+    assert_eq!(a.group_by, GroupBy::Album);
+    assert!(
+        a.menu.is_some(),
+        "the menu stays open so the tick updates in place"
+    );
+
+    // Picking off again removes the separators.
+    draw_hits(&mut a);
+    let (xx, yy) = find_hit(&a, |h| matches!(h, Hit::MenuEntry(7))).expect("off entry");
+    a.on_mouse(right_click(xx, yy));
+    assert_eq!(a.group_by, GroupBy::Off);
+    assert!(a.view.iter().all(|r| r.track().is_some()));
+}
+
+#[test]
+fn add_url_keeps_the_station_name_it_was_given() {
+    let mut a = app("radio-add", 0);
+    command(&mut a, "add-url http://radio.example/live My Station");
+    assert_eq!(a.playlist.len(), 1);
+    let t = &a.playlist.tracks[0];
+    assert!(t.is_stream());
+    assert_eq!(
+        t.display_title(),
+        "My Station",
+        "the playlist entry keeps its fixed name"
+    );
+    assert_eq!(t.display_format(), "radio");
+    assert_eq!(a.status, "Added My Station (radio)");
+
+    // The same URL twice is one station, not two - and the first name stands.
+    command(&mut a, "add-url http://radio.example/live Other Name");
+    assert_eq!(a.playlist.len(), 1);
+    assert_eq!(a.playlist.tracks[0].display_title(), "My Station");
+
+    // No name given: the host becomes it.
+    command(&mut a, "add-url http://other.example/x");
+    assert_eq!(a.playlist.len(), 2);
+    assert_eq!(a.playlist.tracks[1].display_title(), "other.example");
+
+    // https is a first-class stream now: added like http, host as the
+    // default name when none is given.
+    command(&mut a, "add-url https://secure.example/x");
+    assert_eq!(a.playlist.len(), 3);
+    assert!(a.playlist.tracks[2].is_stream());
+    assert_eq!(a.playlist.tracks[2].display_title(), "secure.example");
+
+    // A scheme that is not a stream at all is still refused with a reason
+    // that names it, and changes nothing.
+    command(&mut a, "add-url ftp://files.example/x");
+    assert!(
+        a.error.as_deref().unwrap().contains("ftp"),
+        "the refusal must name the scheme: {:?}",
+        a.error
+    );
+    assert_eq!(a.playlist.len(), 3);
+}
+
+#[test]
+fn add_file_loads_an_m3u_resolving_paths_against_the_list() {
+    let dir = fixture("m3u-add");
+    std::fs::create_dir_all(dir.join("local")).unwrap();
+    helpers::write_wav(&dir.join("local/tone.wav"), 1.0);
+    std::fs::write(
+        dir.join("radio.m3u"),
+        "#EXTM3U\n#EXTINF:0,Named Station\nhttp://a/1\nlocal/tone.wav\n",
+    )
+    .unwrap();
+
+    let mut a = app_in(&dir, 0);
+    a.add_file(&dir.join("radio.m3u"));
+    assert_eq!(a.playlist.len(), 2);
+    assert!(a.playlist.tracks[0].is_stream());
+    assert_eq!(a.playlist.tracks[0].display_title(), "Named Station");
+    assert_eq!(
+        a.playlist.tracks[1].path,
+        dir.join("local/tone.wav"),
+        "a relative target resolves against the list's own directory"
+    );
+    assert_eq!(a.playlist.tracks[1].display_title(), "tone");
+}
+
 #[test]
 fn the_menu_key_opens_the_delete_menu_on_the_playlists_tab() {
     // `m` used to be a no-op there; the same key now reaches the same menu.
@@ -2117,4 +2620,175 @@ fn deleting_a_playlist_refreshes_the_meta_the_panel_draws() {
     c.on_key(key(KeyCode::Char('y')));
     let names: Vec<&str> = c.playlist_meta.iter().map(|(n, _, _)| n.as_str()).collect();
     assert_eq!(names, vec!["Beta"], "`x` left the panel stale: {names:?}");
+}
+
+/// A seek that did not land says so: the bar snapping back in silence reads
+/// as a broken keyboard. A stale path - the queue moved under the event -
+/// stays quiet, the same rule the other worker events follow.
+#[test]
+fn a_seek_that_did_not_land_says_so() {
+    let mut a = app("seek-report", 2);
+    a.queue.jump_to(0);
+    a.audio.set_playing_index(0);
+
+    let current = a.playlist.tracks[0].path.clone();
+    a.handle_audio_event(music_player::audio::Event::SeekFailed { path: current });
+    assert_eq!(a.status, "Could not seek in this file");
+
+    a.status = String::new();
+    a.handle_audio_event(music_player::audio::Event::SeekFailed {
+        path: PathBuf::from("/no/such/file.mp3"),
+    });
+    assert!(a.status.is_empty(), "stale seek failure: {}", a.status);
+}
+
+/// The header's volume part is the third click target: it looks exactly like
+/// the shuffle/repeat toggles, so clicking it has to do something - mute.
+#[test]
+fn clicking_the_header_volume_mutes_and_unmutes() {
+    fn vol_rect(a: &App) -> ratatui::layout::Rect {
+        *a.hits
+            .entries()
+            .iter()
+            .find(|(_, h)| matches!(h, music_player::ui::Hit::Vol))
+            .map(|(r, _)| r)
+            .expect("volume must be a click target")
+    }
+
+    let mut a = app("vol-click", 1);
+    draw_hits(&mut a);
+    let r = vol_rect(&a);
+    assert!(a.on_mouse(click(r.x + r.width / 2, 0)));
+    assert!(a.muted_from.is_some(), "clicking vol should mute");
+    assert_eq!(a.status, "Muted");
+
+    // The label became "muted": the rect moved, and clicking again unmutes.
+    let r = vol_rect(&a);
+    assert!(a.on_mouse(click(r.x + r.width / 2, 0)));
+    assert!(a.muted_from.is_none(), "clicking vol again should unmute");
+}
+
+/// A live station has no position to resume: saving one would have the next
+/// launch try - and fail - to seek the stream, and an older session that
+/// already carries one must not trigger that seek either.
+#[test]
+fn a_live_station_never_resumes_to_a_saved_position() {
+    let _serial = helpers::audio_lock();
+    // The save side: a station that has been playing for two minutes saves
+    // no position at all.
+    let mut a = app("live-save", 1);
+    let mut station = music_player::track::Track::new("http://radio.example/live");
+    station.title = Some("Station Nine".into());
+    a.playlist.add(station);
+    a.queue.note_added();
+    a.rebuild_rows();
+    a.queue.jump_to(1);
+    a.audio.set_playing_index(1);
+    a.audio.seek(Duration::from_secs(120));
+    assert!(a.current_track().is_some_and(|t| t.is_stream()));
+    assert_eq!(
+        a.session().position_ms,
+        0,
+        "a live station's listening time is not a position"
+    );
+
+    // The restore side: an older session carrying a position for a station
+    // must not seek on the next launch.
+    let dir = fixture("live-restore");
+    let store = music_player::storage::Store::open_at(dir.join("cfg")).unwrap();
+    let mut pl = music_player::playlist::Playlist::new("Radio");
+    let mut st = music_player::track::Track::new("http://radio.example/live");
+    st.title = Some("Station Nine".into());
+    pl.add(st);
+    store.save(&pl).unwrap();
+    let mut b = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        42,
+        false,
+        4,
+        10,
+    );
+    let s = music_player::session::Session {
+        playlist: Some("Radio".into()),
+        track_index: Some(0),
+        position_ms: 120_000,
+        was_playing: true,
+        ..Default::default()
+    };
+    b.restore_session(&s, false);
+    assert_eq!(b.current_index(), Some(0), "the station resumes");
+    assert!(b.audio.playing_index().is_some());
+    // A seek would have moved the simulated position to two minutes.
+    assert!(
+        b.audio.position() < Duration::from_secs(5),
+        "the restored station must not seek to its saved position, got {:?}",
+        b.audio.position()
+    );
+}
+
+/// A station selected in the list plays like any other track: its path is a
+/// URL, and no file could be gone.
+#[test]
+fn a_station_selected_in_the_list_plays() {
+    let _serial = helpers::audio_lock();
+    let mut a = app("station-play", 1);
+    let mut station = music_player::track::Track::new("http://radio.example/live");
+    station.title = Some("Station Nine".into());
+    a.playlist.add(station);
+    a.queue.note_added();
+    a.rebuild_rows();
+    a.track_state.select(Some(1));
+    a.play_selected();
+    assert!(
+        !a.error
+            .as_deref()
+            .is_some_and(|e| e.contains("file is gone")),
+        "a stream has no file to be gone: {:?}",
+        a.error
+    );
+    assert_eq!(a.current_index(), Some(1));
+    assert!(
+        a.audio.playing_index().is_some(),
+        "the station starts playing"
+    );
+}
+
+/// A station that never connected is not a corrupt file: the error names the
+/// station the playlist gave it, and says the stream did not answer.
+#[test]
+fn a_station_that_never_connected_says_unreachable() {
+    let mut a = app("dead-station", 1);
+    let mut station = music_player::track::Track::new("http://radio.example/dead");
+    station.title = Some("Station Nine".into());
+    a.playlist.add(station);
+    a.queue.note_added();
+    a.rebuild_rows();
+    let path = a.playlist.tracks[1].path.clone();
+    a.handle_audio_event(music_player::audio::Event::DecodeFailed { path });
+    let err = a.error.expect("the failure must be reported");
+    assert!(err.contains("Station Nine"), "{err}");
+    assert!(err.contains("unreachable"), "{err}");
+}
+
+/// A live stream that reaches its end has dropped: playback stops and says
+/// so, instead of silently skipping to the next track.
+#[test]
+fn a_dropped_station_says_so_instead_of_skipping() {
+    let mut a = app("dropped-station", 0);
+    let mut station = music_player::track::Track::new("http://radio.example/live");
+    station.title = Some("Station Nine".into());
+    a.playlist.add(station);
+    a.queue.note_added();
+    a.rebuild_rows();
+    a.queue.jump_to(0);
+    let path = a.playlist.tracks[0].path.clone();
+    a.handle_audio_event(music_player::audio::Event::Finished { path });
+    assert_eq!(
+        a.current_index(),
+        Some(0),
+        "the queue stays on the dropped station"
+    );
+    assert!(a.audio.playing_index().is_none(), "playback stopped");
+    assert!(a.status.contains("Station Nine"), "{}", a.status);
+    assert!(a.status.contains("reconnect"), "{}", a.status);
 }

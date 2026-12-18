@@ -62,8 +62,10 @@ pub(crate) fn draw_context_menu(
         MenuKind::Playlist => (vec!["Delete playlist".to_string()], " playlist "),
         // A tick means the column is on the screen; a blank means it is
         // hidden. Toggling keeps the menu open so the marks update in place.
-        MenuKind::Cols => (
-            Col::ALL
+        // The grouping choices live here too: the section separators of the
+        // track list are configured right where the columns are.
+        MenuKind::Cols => {
+            let mut entries: Vec<String> = Col::ALL
                 .iter()
                 .map(|c| {
                     format!(
@@ -76,9 +78,16 @@ pub(crate) fn draw_context_menu(
                         c.label()
                     )
                 })
-                .collect(),
-            " columns ",
-        ),
+                .collect();
+            entries.extend(GroupBy::ALL.iter().map(|g| {
+                format!(
+                    "{} Group: {}",
+                    if app.group_by == *g { "\u{2713}" } else { " " },
+                    g.label()
+                )
+            }));
+            (entries, " table ")
+        }
     };
 
     // Windowing: when the list is longer than the screen allows, keep the
@@ -167,18 +176,22 @@ pub(crate) fn draw_context_menu(
     }
 }
 
-pub(crate) fn draw_help(f: &mut Frame, area: Rect) {
+pub(crate) fn draw_help(f: &mut Frame, area: Rect, offset: u16) {
     let lines = help_lines();
     let w = (area.width.saturating_sub(4)).min(96);
     let h = (lines.len() as u16 + 2).min(area.height.saturating_sub(2));
+    // The overlay is usually taller than the terminal: show the window the
+    // offset points at instead of silently dropping the tail.
+    let inner = h.saturating_sub(2) as usize;
+    let start = (offset as usize).min(lines.len().saturating_sub(inner));
     let popup = center_rect(w, h, area);
     f.render_widget(Clear, popup);
     f.render_widget(
-        Paragraph::new(lines)
+        Paragraph::new(lines[start..].to_vec())
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(" keys and commands (press ? again to close) ")
+                    .title(" keys and commands (j/k or PgUp/PgDn scroll, ? closes) ")
                     .border_style(Style::default().fg(Color::Cyan)),
             )
             .wrap(Wrap { trim: false })
@@ -196,7 +209,7 @@ pub(crate) fn help_lines() -> Vec<Line<'static>> {
         ("left / right, b / f", "seek -+10s"),
         (
             "t",
-            "focus the seek bar, then a/d to nudge, Home/End to jump",
+            "focus the seek bar, then a/d to nudge, up/down for coarse, Home/End to jump",
         ),
         ("S", "toggle shuffle"),
         ("r", "cycle repeat: off -> all -> one"),
@@ -220,11 +233,11 @@ pub(crate) fn help_lines() -> Vec<Line<'static>> {
         ),
         (
             "mouse, header",
-            "click shuffle to toggle it, click repeat to cycle off -> all -> one",
+            "click shuffle to toggle it, click repeat to cycle off -> all -> one, click volume to mute/unmute",
         ),
         (
             "right-click header",
-            "show / hide columns; a tick marks the shown ones",
+            "show / hide columns and choose the list grouping",
         ),
         (
             "enter in Playlists",
@@ -237,11 +250,19 @@ pub(crate) fn help_lines() -> Vec<Line<'static>> {
         ("/text", "filter the track list"),
         ("u / d", "move the selected track up / down in the playlist"),
         ("x", "remove the selected track from the playlist"),
+        ("x in Playlists", "delete that playlist (asks to confirm)"),
+        ("w / W", "save the playlist / save it under a new name"),
+        ("I", "add a folder to the playlist"),
+        ("A", "copy the selected track into another playlist"),
+        ("N / R", "new playlist / rename the current one"),
+        ("o", "open a playlist · play a track (like enter)"),
+        ("PageUp / PageDown", "scroll the list"),
         (
             ":add FOLDER",
             "scan a folder recursively and add its audio files",
         ),
         (":add-file F", "add one file"),
+        (":add-url URL [NAME]", "add an internet radio station (http:// or https://)"),
         (":save | :save-as N", "write the playlist (as a new name)"),
         (":new N / :open N", "create / load a playlist"),
         (":list", "list saved playlists"),
@@ -256,6 +277,7 @@ pub(crate) fn help_lines() -> Vec<Line<'static>> {
         (":repeat off|all|one", "repeat mode"),
         (":remove [n] | :up | :down", "edit the playlist"),
         (":sort", "sort by artist then title"),
+        (":group artist|album|year|off", "group the track list into sections"),
         (":clear tracks", "remove every track from this playlist"),
         (":add-to NAME", "add the selected track to another playlist"),
         (":probe", "read durations and tags for tracks missing them"),
@@ -431,7 +453,7 @@ mod tests {
         let buf = term.backend().buffer().clone();
         // First item row sits under the block border of the list body.
         assert_eq!(
-            buf[(5, 4)].bg,
+            buf[(5, 5)].bg,
             strip(),
             "playlists selection must use the same band as tracks/now playing"
         );
@@ -490,23 +512,23 @@ mod tests {
         assert_eq!(hit(3, 0), Some(Hit::Tab(Tab::Playlists)));
         assert_eq!(hit(13, 0), Some(Hit::Tab(Tab::Tracks)));
         assert_eq!(hit(22, 0), Some(Hit::Tab(Tab::NowPlaying)));
-        // Stopped, the now-playing block is two rows of border: the transport
-        // glyph slot is the first inner cell of the only inner line.
+        // Stopped, the now-playing block is three rows: border, the head
+        // line, border. The transport glyph is its first two cells.
         assert_eq!(hit(1, 2), Some(Hit::Transport));
-        // Stopped, the list block starts at row 3: border 3, header 4, data 5-6.
-        assert_eq!(hit(50, 5), Some(Hit::TrackRow(0)));
-        assert_eq!(hit(50, 6), Some(Hit::TrackRow(1)));
-        assert_eq!(hit(50, 7), None);
-        assert_eq!(hit(0, 4), None, "the border is not clickable");
+        // Stopped, the list block starts at row 4: border 4, header 5, data 6-7.
+        assert_eq!(hit(50, 6), Some(Hit::TrackRow(0)));
+        assert_eq!(hit(50, 7), Some(Hit::TrackRow(1)));
+        assert_eq!(hit(50, 8), None);
+        assert_eq!(hit(0, 5), None, "the border is not clickable");
         // The header row is a hit target: right-click opens the column menu.
-        assert_eq!(hit(50, 4), Some(Hit::Header));
+        assert_eq!(hit(50, 5), Some(Hit::Header));
     }
 
     #[test]
     fn hover_underlines_the_row_under_the_pointer() {
         let mut app = app_with_cover();
         // A Moved event sets hover immediately; the draw then paints it.
-        app.mouse_pos = Some((50, 5));
+        app.mouse_pos = Some((50, 6));
         app.hover = Some(Hit::TrackRow(0));
         let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
         term.draw(|f| super::draw(f, &mut app)).unwrap();
@@ -514,7 +536,7 @@ mod tests {
         // Title column of the first data row carries the underline ...
         let buf = term.backend().buffer();
         assert!(
-            buf.cell((10u16, 5u16))
+            buf.cell((10u16, 6u16))
                 .unwrap()
                 .modifier
                 .contains(Modifier::UNDERLINED),
@@ -522,14 +544,14 @@ mod tests {
         );
         // ... and the row below (not hovered) does not.
         assert!(
-            !buf.cell((10u16, 6u16))
+            !buf.cell((10u16, 7u16))
                 .unwrap()
                 .modifier
                 .contains(Modifier::UNDERLINED),
             "only the hovered row is underlined"
         );
         // Moving the pointer re-derives hover on the next draw.
-        app.mouse_pos = Some((50, 6));
+        app.mouse_pos = Some((50, 7));
         term.draw(|f| super::draw(f, &mut app)).unwrap();
         assert_eq!(app.hover, Some(Hit::TrackRow(1)));
     }
@@ -559,7 +581,7 @@ mod tests {
             "only the hovered title is underlined"
         );
         // Moving away clears the underline on the next draw.
-        app.mouse_pos = Some((50, 5));
+        app.mouse_pos = Some((50, 6));
         term.draw(|f| super::draw(f, &mut app)).unwrap();
         assert_eq!(app.hover, Some(Hit::TrackRow(0)));
         let buf = term.backend().buffer();
@@ -578,17 +600,25 @@ mod tests {
         draw_at(&mut app, 100, 24);
         let mut sh = None;
         let mut rp = None;
+        let mut vo = None;
         for c in 0..100u16 {
             match app.hits.at(c, 0).map(|(_, h)| h) {
                 Some(Hit::Shuffle) => sh = Some(c),
                 Some(Hit::Repeat) => rp = Some(c),
+                Some(Hit::Vol) => vo = Some(c),
                 _ => {}
             }
         }
-        let (sh, rp) = (sh.expect("shuffle rect"), rp.expect("repeat rect"));
-        // Right-aligned: the vol part sits between the repeat word and the edge.
+        let (sh, rp, vo) = (
+            sh.expect("shuffle rect"),
+            rp.expect("repeat rect"),
+            vo.expect("volume rect"),
+        );
+        // The scan keeps the last column each rect covers: right-aligned,
+        // so the volume part ends exactly at the screen's right edge.
         assert!(sh < rp, "shuffle precedes repeat");
-        assert!(rp + 10 < 100, "state line ends inside the screen");
+        assert!(rp < vo, "volume follows repeat");
+        assert_eq!(vo, 99, "the state line ends at the right edge");
     }
 
     #[test]

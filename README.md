@@ -86,6 +86,10 @@ Nothing to test with? Generate a demo library (needs ffmpeg):
 kkmp ~/Music/Demo --new demo
 ```
 
+Every run regenerates it: two artists in mixed codecs, untagged and broken
+files, an album jacket image, a cue sheet that splits one image into three
+pseudo-tracks, and an archive that plays like a folder.
+
 ### Command line
 
 ```
@@ -116,26 +120,30 @@ Press `?` in the app at any time for the full overlay.
 | `n` / `.` · `p` / `,` | next / previous (restarts the track if >3s in) |
 | `s` | stop playback |
 | `left` / `right`, `b` / `f` | seek ∓ one step |
-| `t` | focus the seek bar (`a`/`d` nudge, `Home`/`End` jump, `Esc` back) |
+| `t` | focus the seek bar (`a`/`d` nudge, `Up`/`Down` coarse, `Home`/`End` jump, `Esc` back) |
 | `S` · `r` | shuffle on/off · cycle repeat off → all → one |
 | `+` / `-` | volume |
 | `M` | mute |
 | `m` / right-click a track | track menu: remove it, or copy it into another playlist |
-| right-click a playlist | delete that playlist (asks to confirm) |
+| right-click a playlist · `x` on it | delete that playlist (asks to confirm) |
 | `v` | show / hide cover art |
 | `j`/`k`, arrows · `g`/`G` | move selection · top / bottom |
+| `PageUp` / `PageDown` | scroll the list |
 | `1` `2` `3`, `tab` | switch tab |
 | `/text` | filter (`esc` clears) |
 | `u` / `d` · `x` | move / remove the selected track |
-| `enter` | open a playlist · play a track |
+| `w` / `W` | save the playlist · save it under a new name |
+| `I` · `A` | add a folder · copy the selected track into another playlist |
+| `N` · `R` | new playlist · rename the current one |
+| `enter` / `o` | open a playlist · play a track |
 | `q` / `esc` | quit (asks first only about a playlist that has no file yet) |
 | `ctrl-c` | quit immediately |
 
 The mouse works too: click to select, double-click to play or open,
 click/drag the progress bar to seek, click tabs and the header's shuffle /
-repeat, wheel scrolls, right-click a track for its context menu, right-click
+repeat / volume (mute), wheel scrolls, right-click a track for its context menu, right-click
 a playlist in the Playlists tab to delete it, and right-click the table
-header for the column menu.
+header for the column and grouping menu.
 
 ### Columns
 
@@ -143,9 +151,31 @@ The table shows `#`, `TITLE`, `ARTIST`, `LENGTH` by default. Right-clicking
 the header opens a menu with every column — a tick (`✓`) marks the ones that
 are on screen, a blank marks a hidden one — and toggling keeps the menu open
 so several columns can be set in one go: `FORMAT` (mp3 / flac / ogg / …),
-`YEAR`, `ALBUM` next to the classic four. The choice is stored in the session
-file, so it survives a restart; sessions written by older kkmp fall back to
-the default four.
+`YEAR`, `ALBUM` next to the classic four. The same menu also chooses how the
+list is grouped — `Group: off / artist / album / year` puts a separator line
+before each section, sorted and stable inside it — and `:group artist`
+does the same from the command line. Grouping shapes **both** track tables:
+the Tracks tab and Now Playing alike. Both choices are stored in the session
+file, so they survive a restart; sessions written by older kkmp fall back to
+the default four columns and no grouping.
+
+### Radio
+
+`:add-url http://host/stream [NAME]` (or `:radio …`) adds an internet radio
+station; `:add-file LIST.m3u` loads a station list, and a folder scan
+(`:add FOLDER`) picks up `.m3u` files it finds, resolving their relative
+paths against the list's own directory. Stations are ordinary playlist
+entries: the name you give them is theirs for good. What the stream says is
+playing — its Icecast/Shoutcast metadata — shows up in **Now Playing** next
+to a `● LIVE` badge, and never in the list.
+
+Both `http://` and `https://` work: kkmp carries its own TLS stack (rustls)
+and checks certificates against the bundled Mozilla roots, so an `https://`
+station is carried in full - and one whose certificate does not verify is
+reported, never silently downgraded to plain HTTP. A live stream cannot be
+seeked, and the app says so instead of pretending. A station that stops
+sending audio stops playback and names itself in the status line - press play
+to reconnect; it never silently skips to the next track.
 
 ## Commands
 
@@ -153,12 +183,15 @@ Press `:` to open the command line (`:help` lists everything). The common ones:
 
 ```
 :add FOLDER          scan a folder and add its audio files
+:add-url URL [NAME]  add an internet radio station (http:// or https://)
+:add-file LIST.m3u   add stations (and files) from an M3U list
 :save / :save-as N   write the playlist (optionally under a new name)
 :new N / :open N     create / load a playlist
 :play :pause :next :prev :restart
 :seek 90 | :seek -30 | :seek 1:30
 :vol 40 · :mute · :shuffle on|off · :repeat off|all|one
 :remove [n] · :up · :down · :sort · :clear
+:group artist|album|year|off   group the track list into sections
 :add-to NAME         add the selected track to another playlist
 :paths on|off        show file names instead of tags
 :quit [--force]
@@ -177,10 +210,12 @@ CI) it stays off and nothing changes.
 - **Tracks** — the playlist you're working on: filter, reorder, remove, add.
   `enter` plays a track and adopts that playlist for playback.
 - **Now Playing** — always the playlist that is actually playing, no matter
-  what the Tracks tab is showing.
+  what the Tracks tab is showing. Grouped by the same choice as the Tracks
+  tab (flat while grouping is off).
 
-Both track tables share the column set from the header menu, and the flexible
-columns (title, artist, album) widen to fill the space when one is hidden.
+Both track tables share the column set and the grouping from the header menu,
+and the flexible columns (title, artist, album) widen to fill the space when
+one is hidden.
 
 Playlists live in the platform config folder — `~/.config/kkmp/playlists/*.json`
 on Linux/macOS, `%APPDATA%\kkmp\playlists` on Windows — plain, editable JSON.

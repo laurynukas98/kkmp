@@ -7,7 +7,8 @@ use ratatui::widgets::{
 use ratatui::Frame;
 
 use crate::app::{
-    fmt_time, fmt_time_opt, App, Col, Cols, Focus, Menu, MenuKind, MenuTarget, Mode, Tab,
+    fmt_time, fmt_time_opt, App, Col, Cols, Focus, GroupBy, Menu, MenuKind, MenuTarget, Mode, Tab,
+    ViewRow,
 };
 use crate::audio::VIZ_BANDS;
 use crate::playlist::{Playlist, RepeatMode};
@@ -49,6 +50,8 @@ pub enum Hit {
     Shuffle,
     /// The repeat indicator in the header: cycles off -> all -> one.
     Repeat,
+    /// The volume indicator in the header: toggles mute.
+    Vol,
     PlaylistRow(usize),
     TrackRow(usize),
     NowRow(usize),
@@ -113,7 +116,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let now_h = if app.audio.playing_index().is_some() {
         4
     } else {
-        2
+        // Stopped keeps one inner row: the box stays readable (glyph, title,
+        // position of the last track) instead of collapsing to bare borders.
+        3
     };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -147,18 +152,36 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.hits = hits;
 
     if app.help {
-        draw_help(f, area);
+        draw_help(f, area, app.help_offset);
     }
     if let Some(e) = &app.shown_error {
         draw_notice(f, e, area, Color::Red, " error ");
-    } else if app.audio.audio_dead() && app.error.is_none() {
-        draw_notice(
-            f,
-            "no audio device: running silent, position is simulated",
-            area,
-            Color::DarkGray,
-            " audio ",
-        );
+    } else if app.audio.audio_dead()
+        && app.error.is_none()
+        // A box over the list for the whole session is not information, it
+        // is an obstruction: the idle frames already carried the notice, and
+        // while something plays the moving position bar is the signal.
+        && !(app.audio.playing_index().is_some() && !app.audio.is_paused())
+    {
+        // A panicked worker is not a missing device: say what actually
+        // happened instead of promising simulated playback that never comes.
+        let (text, color) = if app.audio.worker_lost() {
+            (
+                format!(
+                    "playback stopped: {} - restart kkmp to play again",
+                    app.audio
+                        .audio_error()
+                        .unwrap_or_else(|| "an internal error".to_string())
+                ),
+                Color::Red,
+            )
+        } else {
+            (
+                "no audio device: running silent, position is simulated".to_string(),
+                Color::DarkGray,
+            )
+        };
+        draw_notice(f, &text, area, color, " audio ");
     }
     if app.confirm_remove.is_some() {
         // The confirm prompt is surfaced through the status line.
@@ -225,10 +248,24 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
 
     // Tabs on the left, playback state on the right. Splitting the row keeps the
     // two from drawing over each other in a narrow terminal.
-    let (sh, rp, vo) = playback_state(app);
-    let state = format!("{sh}  {rp}  {vo}");
+    let all_parts = {
+        let (sh, rp, vo) = playback_state(app);
+        [(sh, Hit::Shuffle), (rp, Hit::Repeat), (vo, Hit::Vol)]
+    };
+    let state = all_parts
+        .iter()
+        .map(|(s, _)| s.as_str())
+        .collect::<Vec<_>>()
+        .join("  ");
     let want = (state.chars().count() + 2) as u16;
-    let (left, right) = if area.width > want + 12 {
+    // The tab titles need their full width to stay readable, so the narrow
+    // fallback packs state parts beside them instead of truncating either.
+    let tab_w: u16 = Tab::ALL
+        .iter()
+        .map(|t| t.title().chars().count() as u16)
+        .sum::<u16>()
+        + Tab::ALL.len().saturating_sub(1) as u16;
+    let (left, right, parts) = if area.width > want + 12 {
         let w = area.width - want;
         (
             Rect { width: w, ..area },
@@ -237,9 +274,46 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
                 width: want,
                 ..area
             },
+            all_parts.to_vec(),
         )
     } else {
-        (area, Rect::default())
+        // Narrow: the tabs keep their full width and as many state parts as
+        // fit join them at the right edge, most valuable first - volume also
+        // appears in the now playing box, while repeat and shuffle appear
+        // nowhere else. Kept parts go back to their usual order. The tab
+        // titles carry their own padding, so no extra gap is added.
+        let mut by_value = all_parts.to_vec();
+        by_value.sort_by_key(|(_, h)| match h {
+            Hit::Repeat => 0,
+            Hit::Shuffle => 1,
+            Hit::Vol => 2,
+            _ => 3,
+        });
+        let mut kept: Vec<(String, Hit)> = Vec::new();
+        let mut used = tab_w;
+        for (s, hit) in by_value {
+            let gap = if kept.is_empty() { 0 } else { 2 };
+            if used + gap + s.chars().count() as u16 <= area.width {
+                used += gap + s.chars().count() as u16;
+                kept.push((s, hit));
+            }
+        }
+        kept.sort_by_key(|(_, h)| {
+            [Hit::Shuffle, Hit::Repeat, Hit::Vol]
+                .iter()
+                .position(|c| c == h)
+                .unwrap_or(3)
+        });
+        let right = if kept.is_empty() {
+            Rect::default()
+        } else {
+            Rect {
+                x: area.x + tab_w,
+                width: area.width - tab_w,
+                ..area
+            }
+        };
+        (area, right, kept)
     };
 
     // Hit rects for the tab titles: laid out left to right separated by the
@@ -296,29 +370,23 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
 
     if right.width > 0 {
         // Right-aligned: the text ends at the rect's right edge, so its start
-        // (and the click rects for the two toggles) are computable here.
-        let len = state.chars().count() as u16;
-        let x0 = right.x + right.width - len;
-        let sh_w = sh.chars().count() as u16;
-        let rp_w = rp.chars().count() as u16;
-        hits.push(
-            Rect {
-                x: x0,
-                y: area.y,
-                width: sh_w,
-                height: 1,
-            },
-            Hit::Shuffle,
-        );
-        hits.push(
-            Rect {
-                x: x0 + sh_w + 2,
-                y: area.y,
-                width: rp_w,
-                height: 1,
-            },
-            Hit::Repeat,
-        );
+        // (and the click rects) are computable here.
+        let width_of = |s: &str| s.chars().count() as u16;
+        let len: u16 = parts.iter().map(|(s, _)| width_of(s)).sum::<u16>()
+            + 2 * parts.len().saturating_sub(1) as u16;
+        let mut x = right.x + right.width - len;
+        for (s, hit) in &parts {
+            hits.push(
+                Rect {
+                    x,
+                    y: area.y,
+                    width: width_of(s),
+                    height: 1,
+                },
+                *hit,
+            );
+            x += width_of(s) + 2;
+        }
         let hov = |h: Hit| app.hover == Some(h);
         let part = |s: &str, hovered: bool| {
             let mut style = Style::default().fg(Color::Cyan);
@@ -327,13 +395,14 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
             }
             Span::styled(s.to_string(), style)
         };
-        let line = Line::from(vec![
-            part(&sh, hov(Hit::Shuffle)),
-            Span::raw("  "),
-            part(&rp, hov(Hit::Repeat)),
-            Span::raw("  "),
-            Span::styled(vo, Style::default().fg(Color::Cyan)),
-        ]);
+        let mut spans: Vec<Span> = Vec::new();
+        for (i, (s, hit)) in parts.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw("  "));
+            }
+            spans.push(part(s, hov(*hit)));
+        }
+        let line = Line::from(spans);
         f.render_widget(
             Paragraph::new(line).alignment(ratatui::layout::Alignment::Right),
             right,
@@ -443,7 +512,15 @@ fn draw_now_playing(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap)
         PLAY
     };
 
+    let is_stream = track.is_some_and(|t| t.is_stream());
     let (title, artist) = match track {
+        // A live station shows the stream's own metadata here and only
+        // here: the playlist entry keeps the name it was added under,
+        // however the station describes itself minute to minute.
+        Some(t) if t.is_stream() => match app.audio.radio_meta() {
+            Some(m) => (m.title, m.artist.unwrap_or_default()),
+            None => (t.display_title(), String::new()),
+        },
         Some(t) => (t.display_title(), t.display_artist()),
         None if playing => ("(loading...)".into(), String::new()),
         None if app.playlist.is_empty() => ("no tracks yet".into(), String::new()),
@@ -456,25 +533,35 @@ fn draw_now_playing(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap)
     // row it used to live on. Widths are taken before the spans move the
     // title/artist strings.
     let stats = track_stats(app);
-    let head_w = 2 + dwidth(&title) + 2 + dwidth(&artist);
+    // The badge has its own width: the right-aligned stats must not crowd it.
+    const LIVE_BADGE: &str = "\u{25cf} LIVE  ";
+    let head_w =
+        2 + dwidth(&title) + 2 + dwidth(&artist) + if is_stream { dwidth(LIVE_BADGE) } else { 0 };
     let pad = (area.width as usize)
         .saturating_sub(2)
         .saturating_sub(head_w + dwidth(&stats));
-    let mut head_spans = vec![
-        Span::styled(
-            format!("{state} "),
-            Style::default()
-                .fg(if playing && !app.audio.is_paused() {
-                    Color::Green
-                } else {
-                    Color::DarkGray
-                })
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
-        Span::raw("  "),
-        Span::styled(artist, Style::default().fg(Color::Gray)),
-    ];
+    let mut head_spans = vec![Span::styled(
+        format!("{state} "),
+        Style::default()
+            .fg(if playing && !app.audio.is_paused() {
+                Color::Green
+            } else {
+                Color::DarkGray
+            })
+            .add_modifier(Modifier::BOLD),
+    )];
+    if is_stream {
+        head_spans.push(Span::styled(
+            LIVE_BADGE,
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+    }
+    head_spans.push(Span::styled(
+        title,
+        Style::default().add_modifier(Modifier::BOLD),
+    ));
+    head_spans.push(Span::raw("  "));
+    head_spans.push(Span::styled(artist, Style::default().fg(Color::Gray)));
     if !stats.is_empty() {
         head_spans.push(Span::raw(" ".repeat(pad)));
         head_spans.push(Span::styled(stats, Style::default().fg(Color::DarkGray)));
@@ -571,14 +658,21 @@ fn draw_now_playing(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap)
 fn draw_seek_bar(f: &mut Frame, app: &App, area: Rect) {
     let pos = app.audio.position();
     let dur = app.current_duration();
+    // A live stream has no position and no end: the bar says so instead of
+    // showing a time that never moves.
+    let is_stream = app.current_track().is_some_and(|t| t.is_stream());
     // Elapsed / total time instead of ratatui's default percentage label.
-    let label = match dur {
-        Some(d) if d.as_secs_f64() > 0.0 => format!(
-            "{} / {}",
-            crate::app::fmt_time(pos.min(d)),
-            crate::app::fmt_time(d)
-        ),
-        _ => String::from("--:-- / --:--"),
+    let label = if is_stream {
+        format!("{} LIVE", "\u{25cf}")
+    } else {
+        match dur {
+            Some(d) if d.as_secs_f64() > 0.0 => format!(
+                "{} / {}",
+                crate::app::fmt_time(pos.min(d)),
+                crate::app::fmt_time(d)
+            ),
+            _ => String::from("--:-- / --:--"),
+        }
     };
     let frac = match dur {
         Some(d) if d.as_secs_f64() > 0.0 => (pos.as_secs_f64() / d.as_secs_f64()).clamp(0.0, 1.0),
@@ -601,7 +695,7 @@ fn draw_seek_bar(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(gauge, area);
     if focused {
         f.render_widget(
-            Paragraph::new("<- a/d to nudge, left/right for coarse, Home/End to jump ->")
+            Paragraph::new("<- a/d to nudge, up/down for coarse, Home/End to jump ->")
                 .style(Style::default().fg(Color::DarkGray)),
             area,
         );

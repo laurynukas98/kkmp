@@ -59,6 +59,9 @@ fn playback_of_a_real_file_reports_progress_and_finish() {
                 Event::DecodeFailed { path } => {
                     panic!("this valid WAV should decode, failed on {}", path.display());
                 }
+                Event::SeekFailed { path } => {
+                    panic!("this valid WAV should seek, failed on {}", path.display());
+                }
             }
         }
         if finished {
@@ -409,4 +412,33 @@ fn a_cue_pseudo_track_stops_at_its_span_end_not_the_image_end() {
         max_pos < Duration::from_secs(3),
         "the track ended at its two-second sheet end, not at 4 s into the image: {max_pos:?}"
     );
+}
+
+/// A radio station must not disturb the transport when no device is present:
+/// the simulated clock ticks as usual, no connection is attempted anywhere
+/// (there is no worker to do it), and a live stream never "finishes".
+#[test]
+fn a_stream_track_ticks_without_connecting_when_simulated() {
+    let _serial = helpers::audio_lock();
+    let audio = Audio::open();
+    if !audio.simulated {
+        // With a real device the worker would try to connect; the actual
+        // stream reading is covered by the mock-server tests in stream.rs.
+        return;
+    }
+    audio.play(TrackRef {
+        path: "http://127.0.0.1:1/radio".into(),
+        entry: None,
+        span: None,
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        audio.position() > Duration::ZERO,
+        "the simulated transport still ticks for a stream"
+    );
+    assert!(
+        audio.poll_events().is_empty(),
+        "a live stream has no end to report"
+    );
+    audio.stop();
 }

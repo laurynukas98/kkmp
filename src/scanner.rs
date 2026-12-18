@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::cue;
+use crate::flac;
 
 use symphonia::core::codecs::CODEC_TYPE_NULL;
 use symphonia::core::formats::{FormatOptions, FormatReader};
@@ -12,6 +13,7 @@ use symphonia::core::meta::{MetadataOptions, StandardTagKey};
 use symphonia::core::probe::Hint;
 
 use crate::archive;
+use crate::m3u;
 use crate::track::{is_audio_file, Track};
 
 /// Recursively collect audio files under `root`, sorted by path.
@@ -20,6 +22,12 @@ pub fn scan_dir(root: &Path, max_depth: usize) -> Vec<Track> {
     if root.is_file() {
         if is_audio_file(root) {
             out.push(Track::new(root.to_path_buf()));
+        } else if m3u::is_playlist(root) {
+            // A radio list handed straight to the scanner: every entry is a
+            // track, paths resolved against the list's own directory.
+            if let Ok(entries) = m3u::read_file(root) {
+                out.extend(m3u::to_tracks(&entries, root.parent()));
+            }
         } else if archive::is_archive(root) {
             if let Ok(inner) = archive::list_audio_entries(root) {
                 for e in inner {
@@ -63,20 +71,32 @@ pub fn expand_cues(tracks: Vec<Track>) -> Vec<Track> {
         let sheets = cache
             .entry(container.clone())
             .or_insert_with(|| load_cues(&container, t.entry.is_some()));
-        let sheet = sheets
+        // An external sheet wins; a FLAC that carries the chart inside
+        // itself is the fallback, and only for files on disk - entries
+        // inside an archive are not opened for this.
+        let external = sheets
             .iter()
             .find(|s| s.file.as_deref().is_some_and(|f| cue::same_name(f, &image)))
-            .filter(|s| s.tracks.len() > 1);
+            .filter(|s| s.tracks.len() > 1)
+            .cloned();
+        let embedded = if external.is_none() && t.entry.is_none() && is_flac(&t.path) {
+            flac::embedded_cue(&t.path).filter(|s| s.tracks.len() > 1)
+        } else {
+            None
+        };
+        let sheet = external.or(embedded);
         let Some(sheet) = sheet else {
             out.push(t);
             continue;
         };
         for (i, ct) in sheet.tracks.iter().enumerate() {
-            // The last track's length is the image's - only the probe knows it.
-            let dur = sheet
-                .tracks
-                .get(i + 1)
-                .map(|n| n.offset_ms.saturating_sub(ct.offset_ms));
+            let dur = match sheet.tracks.get(i + 1) {
+                Some(n) => Some(n.offset_ms.saturating_sub(ct.offset_ms)),
+                // A sheet that knows where the image ends - a FLAC lead-out
+                // does - lengths the last pseudo-track exactly; a text sheet
+                // does not, and only the probe knows it.
+                None => sheet.end_ms.map(|e| e.saturating_sub(ct.offset_ms)),
+            };
             out.push(Track {
                 path: t.path.clone(),
                 entry: t.entry.clone(),
@@ -142,6 +162,11 @@ fn load_cues(container: &Path, in_archive: bool) -> Vec<cue::CueSheet> {
     out
 }
 
+fn is_flac(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("flac"))
+}
+
 /// `depth` counts how many directories deep the *contents* being listed are,
 /// so `max_depth = 1` lists only the top-level folder's files.
 fn walk(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<Track>) {
@@ -156,7 +181,8 @@ fn walk(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<Track>) {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        // Skip hidden files/dirs and symlinked dirs (avoids cycles).
+        // Skip hidden files/dirs; a symlinked dir stays skipped (avoids
+        // cycles), but a symlink to a file must still be a track.
         if name.starts_with('.') {
             continue;
         }
@@ -164,15 +190,33 @@ fn walk(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<Track>) {
             Ok(ft) => ft,
             Err(_) => continue,
         };
-        if ft.is_dir() {
+        // On Unix the link reports itself: follow it once so a linked audio
+        // file is found. Anything the link does not resolve to a plain file
+        // (dirs, broken links) is skipped.
+        let is_dir = if ft.is_symlink() {
+            match std::fs::metadata(&path) {
+                Ok(m) if m.is_file() => false,
+                Ok(_) | Err(_) => continue,
+            }
+        } else {
+            ft.is_dir()
+        };
+        if is_dir {
             walk(&path, depth + 1, max_depth, out);
-        } else if ft.is_file() && is_audio_file(&path) {
+        } else if is_audio_file(&path) {
             let mut t = Track::new(path.clone());
             if let Ok(m) = std::fs::metadata(&path) {
                 t.file_size = Some(m.len());
             }
             out.push(t);
-        } else if ft.is_file() && archive::is_archive(&path) {
+        } else if m3u::is_playlist(&path) {
+            // A radio list inside the scanned folder: its entries become
+            // tracks of their own, relative paths against the list's
+            // directory.
+            if let Ok(entries) = m3u::read_file(&path) {
+                out.extend(m3u::to_tracks(&entries, path.parent()));
+            }
+        } else if archive::is_archive(&path) {
             // Audio inside the archive becomes tracks of their own; the
             // archive itself is never touched beyond listing it.
             if let Ok(inner) = archive::list_audio_entries(&path) {
@@ -513,6 +557,76 @@ FILE \"img.wav\" WAVE
   INDEX 01 00:02:00
 ";
 
+    /// A radio list inside the scanned folder contributes its entries: URLs
+    /// become stream tracks, relative paths resolve against the list.
+    #[test]
+    fn scan_picks_up_m3u_lists_inside_the_folder() {
+        let dir = std::env::temp_dir().join(format!("kkmp_m3u_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("song.wav"), b"x").unwrap();
+        std::fs::write(
+            dir.join("radio.m3u"),
+            "#EXTM3U\n#EXTINF:0,Named\nhttp://a/1\nsub/tone.wav\n",
+        )
+        .unwrap();
+        let tracks = scan_dir(&dir, 2);
+        let stream = tracks
+            .iter()
+            .find(|t| t.is_stream())
+            .expect("the station is a track of its own");
+        assert_eq!(stream.display_title(), "Named");
+        let local = tracks
+            .iter()
+            .find(|t| t.path.ends_with("sub/tone.wav"))
+            .expect("the local entry is a track too");
+        assert_eq!(
+            local.path,
+            dir.join("sub/tone.wav"),
+            "relative targets resolve against the list's directory"
+        );
+        assert_eq!(
+            tracks.len(),
+            3,
+            "song.wav plus the list's two entries; the list file itself is not a track"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A symlink to an audio file is a track; a symlink to a directory is
+    /// still skipped (the cycle guard).
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_audio_files_are_scanned_but_linked_dirs_are_not() {
+        let dir = std::env::temp_dir().join(format!("kkmp_symlink_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::write(dir.join("real/song.wav"), b"x").unwrap();
+        std::os::unix::fs::symlink(dir.join("real/song.wav"), dir.join("linked.wav")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("linked-dir")).unwrap();
+        let tracks = scan_dir(&dir, 2);
+        let names: Vec<String> = tracks
+            .iter()
+            .map(|t| {
+                t.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let has = |n: &str| names.iter().any(|x| x == n);
+        assert!(has("song.wav"), "the real file is found: {names:?}");
+        assert!(
+            has("linked.wav"),
+            "a symlink to a file is a track: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.contains("linked-dir")),
+            "a linked dir must not be walked (cycles): {names:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_sibling_cue_expands_the_image_into_pseudo_tracks() {
         let dir = std::env::temp_dir().join(format!("kkmp_cue_{}", std::process::id()));
@@ -549,6 +663,58 @@ FILE \"img.wav\" WAVE
         let tracks = scan_dir(&dir, 1);
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].start_offset_ms, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A minimal FLAC carrying a three-track CUESHEET block: 44.1 kHz,
+    /// tracks at 0, 15 s and 30 s, lead-out at 45 s.
+    fn embedded_cue_flac() -> Vec<u8> {
+        fn track(offset: u64, number: u8) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&offset.to_be_bytes());
+            v.push(number);
+            v.extend_from_slice(&[0u8; 12]); // ISRC
+            v.extend_from_slice(&[0u8; 14]); // type + pre-emphasis + reserved
+            v.push(1); // one index point
+            v.extend_from_slice(&0u64.to_be_bytes());
+            v.push(1);
+            v.extend_from_slice(&[0u8; 3]);
+            v
+        }
+        let mut chart = vec![0u8; 128]; // catalog
+        chart.extend_from_slice(&0u64.to_be_bytes()); // lead-in
+        chart.extend_from_slice(&[0u8; 259]); // CD flag + reserved
+        chart.push(4); // three tracks plus the lead-out
+        chart.extend(track(0, 1));
+        chart.extend(track(661_500, 2));
+        chart.extend(track(1_323_000, 3));
+        chart.extend(track(1_984_500, 170));
+        let mut info = vec![0u8; 34];
+        info[10..14].copy_from_slice(&(44_100u32 << 12).to_be_bytes());
+        let mut out = b"fLaC".to_vec();
+        out.push(0);
+        out.extend_from_slice(&(info.len() as u32).to_be_bytes()[1..]);
+        out.extend_from_slice(&info);
+        out.push(0x80 | 5);
+        out.extend_from_slice(&(chart.len() as u32).to_be_bytes()[1..]);
+        out.extend_from_slice(&chart);
+        out
+    }
+
+    #[test]
+    fn an_embedded_cue_splits_a_flac_like_a_sibling_sheet() {
+        let dir = std::env::temp_dir().join(format!("kkmp_embedded_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("album.flac"), embedded_cue_flac()).unwrap();
+        let tracks = scan_dir(&dir, 1);
+        assert_eq!(tracks.len(), 3, "the embedded chart splits the file");
+        assert_eq!(tracks[0].title.as_deref(), Some("Track 01"));
+        assert_eq!(tracks[0].start_offset_ms, Some(0));
+        assert_eq!(tracks[1].start_offset_ms, Some(15_000));
+        assert_eq!(tracks[1].duration_ms, Some(15_000));
+        // The lead-out gives the last track an exact length.
+        assert_eq!(tracks[2].duration_ms, Some(15_000));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

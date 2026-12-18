@@ -387,8 +387,17 @@ impl App {
             self.status
                 .push_str(" | type :save <name> or :save-as <name> to name this playlist");
         }
-        // An archive contributes its audio entries, one track each.
-        let tracks: Vec<Track> = if archive::is_archive(&path) {
+        // An M3U file contributes its entries: stream URLs become radio
+        // tracks, paths resolve against the file's own directory.
+        let tracks: Vec<Track> = if m3u::is_playlist(&path) {
+            match m3u::read_file(&path) {
+                Ok(entries) => m3u::to_tracks(&entries, path.parent()),
+                Err(e) => {
+                    self.error = Some(format!("cannot read playlist: {e}"));
+                    return;
+                }
+            }
+        } else if archive::is_archive(&path) {
             match archive::list_audio_entries(&path) {
                 Ok(entries) => entries
                     .into_iter()
@@ -425,6 +434,38 @@ impl App {
             self.status = format!("Added {added} track(s) from {}", path.display());
         } else {
             self.status = format!("Already in playlist: {}", path.display());
+        }
+    }
+
+    /// Add an internet radio station by URL. The playlist entry keeps the
+    /// given name (or the station's host) for good: what the stream says it
+    /// is playing belongs to Now Playing, never to the list.
+    pub fn add_url(&mut self, url: &str, name: Option<String>) {
+        // parse_url validates and doubles as the source of the default
+        // name, so a bad URL is reported once, here.
+        let parsed = match crate::stream::parse_url(url) {
+            Ok(p) => p,
+            Err(e) => {
+                self.error = Some(e);
+                return;
+            }
+        };
+        let name = name.unwrap_or_else(|| parsed.host.clone());
+        if self.active.is_empty() {
+            self.status
+                .push_str(" | type :save <name> or :save-as <name> to name this playlist");
+        }
+        let mut t = Track::new(url);
+        t.title = Some(name.clone());
+        if self.visible_mut().add(t) {
+            if !self.browsing() {
+                self.queue.note_added();
+            }
+            self.persist_current();
+            self.rebuild_rows();
+            self.status = format!("Added {name} (radio)");
+        } else {
+            self.status = format!("Already in playlist: {name}");
         }
     }
 
@@ -470,20 +511,28 @@ impl App {
                     return;
                 }
             },
-            Tab::NowPlaying => match self.now_state.selected() {
-                Some(i) => (
-                    MenuTarget::Track {
-                        index: i,
-                        live: true,
-                    },
-                    MenuKind::Root,
-                    Hit::NowRow(i),
-                ),
-                None => {
-                    self.error = Some(NO_TRACK.into());
-                    return;
+            Tab::NowPlaying => {
+                // The selection is a row of `now_view`; the menu needs the
+                // track behind it, which a separator may sit above.
+                let row = match self.now_state.selected() {
+                    Some(r) => r,
+                    None => {
+                        self.error = Some(NO_TRACK.into());
+                        return;
+                    }
+                };
+                match self.now_view.get(row).and_then(|r| r.track()) {
+                    Some(index) => (
+                        MenuTarget::Track { index, live: true },
+                        MenuKind::Root,
+                        Hit::NowRow(row),
+                    ),
+                    None => {
+                        self.error = Some(NO_TRACK.into());
+                        return;
+                    }
                 }
-            },
+            }
             Tab::Tracks => {
                 // The rect belongs to the row; the menu needs the track
                 // behind it, which a filter may have moved.
@@ -494,7 +543,7 @@ impl App {
                         return;
                     }
                 };
-                match self.rows.get(row).copied() {
+                match self.view.get(row).and_then(|r| r.track()) {
                     Some(index) => (
                         MenuTarget::Track {
                             index,
@@ -546,10 +595,12 @@ impl App {
         }
         match self.hits.at(x, y).map(|(_, h)| h) {
             Some(Hit::TrackRow(row)) => {
+                // A right-click on a separator acts on the track below it.
+                let row = self.snap_to_track(row, true).unwrap_or(row);
                 self.track_state.select(Some(row));
                 // The click carries a *row* of whatever the filter shows, so
                 // translate it before the menu can act on it.
-                let Some(index) = self.rows.get(row).copied() else {
+                let Some(index) = self.view.get(row).and_then(|r| r.track()) else {
                     return true;
                 };
                 self.menu = Some(Menu {
@@ -564,14 +615,16 @@ impl App {
                 true
             }
             Some(Hit::NowRow(p)) => {
+                // A right-click on a separator acts on the track below it.
+                let p = snap_row_in(&self.now_view, p, true).unwrap_or(p);
                 self.now_state.select(Some(p));
+                let Some(index) = self.now_view.get(p).and_then(|r| r.track()) else {
+                    return true;
+                };
                 self.menu = Some(Menu {
                     kind: MenuKind::Root,
                     sel: 0,
-                    target: MenuTarget::Track {
-                        index: p,
-                        live: true,
-                    },
+                    target: MenuTarget::Track { index, live: true },
                     at: (x, y.saturating_add(1)),
                 });
                 true
@@ -600,7 +653,7 @@ impl App {
     }
 
     /// How many entries the current menu level shows.
-    pub(crate) fn menu_len(&self) -> usize {
+    pub fn menu_len(&self) -> usize {
         match self.menu {
             Some(Menu {
                 kind: MenuKind::Root,
@@ -618,7 +671,7 @@ impl App {
             Some(Menu {
                 kind: MenuKind::Cols,
                 ..
-            }) => Col::ALL.len(),
+            }) => Col::ALL.len() + GroupBy::ALL.len(),
             _ => 0,
         }
     }
@@ -632,8 +685,15 @@ impl App {
             // Toggling keeps the menu open so several columns can be set
             // in one go; the check marks update in place.
             MenuKind::Cols => {
-                if let Some(c) = Col::ALL.get(sel) {
-                    self.cols.toggle(*c);
+                if sel < Col::ALL.len() {
+                    if let Some(c) = Col::ALL.get(sel) {
+                        self.cols.toggle(*c);
+                    }
+                } else if let Some(g) = GroupBy::ALL.get(sel - Col::ALL.len()) {
+                    // The grouping choice takes effect at once; the menu stays
+                    // open so the check mark can be seen.
+                    let g = *g;
+                    self.set_grouping(g);
                 }
             }
             MenuKind::Playlist => {
@@ -798,32 +858,80 @@ impl App {
         );
     }
 
+    /// Switch the grouping of the track lists. The selection follows the
+    /// same track into its new group instead of staying on a row number -
+    /// on the Tracks tab and on Now Playing alike.
+    pub fn set_grouping(&mut self, g: GroupBy) {
+        let track = self.selected_track();
+        let now_track = self.selected_now_track();
+        self.group_by = g;
+        self.rebuild_view();
+        self.rebuild_now_view();
+        if let Some(t) = track {
+            if let Some(row) = self.row_of(t) {
+                self.track_state.select(Some(row));
+            }
+        }
+        if let Some(t) = now_track {
+            if let Some(row) = self.now_row_of(t) {
+                self.now_state.select(Some(row));
+            }
+        }
+        self.status = match g {
+            GroupBy::Off => "Grouping off".to_string(),
+            _ => format!("Grouped by {}", g.label()),
+        };
+    }
+
     /// Move the selection up/down. `from_now` picks the selection source:
     /// the Now Playing tab's row into the live playlist, else the visible
     /// (possibly filtered) Tracks list. The queue follows whenever the edited
     /// list is the live playlist.
     pub fn move_selected(&mut self, delta: i32, from_now: bool) {
         let live = from_now || !self.browsing();
-        let (idx, from_row, rows_len) = if from_now {
-            match self.now_state.selected() {
-                Some(i) if i < self.playlist.len() => (i, i, self.playlist.len()),
-                _ => return,
-            }
+        // Both tabs move through their *display* list, so a grouped move
+        // stops at the separators instead of crossing into another group,
+        // where the track would immediately sort back into its own. With
+        // grouping off the display list is the playlist itself, and the
+        // step lands on the very next track.
+        let Some(from_row) = (if from_now {
+            self.now_state.selected()
         } else {
-            let Some(idx) = self.selected_track() else {
+            self.track_state.selected()
+        }) else {
+            return;
+        };
+        let (idx, to) = {
+            let view = if from_now { &self.now_view } else { &self.view };
+            let Some(idx) = view.get(from_row).and_then(|r| r.track()) else {
                 return;
             };
-            let from_row = match self.row_of(idx) {
-                Some(r) => r,
-                None => return,
+            // The span of the current group: between the separator above and
+            // the separator below.
+            let start = (0..=from_row)
+                .rev()
+                .find(|r| matches!(view[*r], ViewRow::Header(_)))
+                .map(|h| h + 1)
+                .unwrap_or(0);
+            let end = (from_row..view.len())
+                .find(|r| matches!(view[*r], ViewRow::Header(_)))
+                .unwrap_or(view.len());
+            let next = if delta > 0 {
+                (from_row + 1..end).find(|r| view[*r].track().is_some())
+            } else {
+                (start..from_row).rev().find(|r| view[*r].track().is_some())
             };
-            (idx, from_row, self.rows.len())
+            let Some(to_row) = next else {
+                if self.group_by != GroupBy::Off {
+                    self.status = "Already at the end of the group".into();
+                }
+                return;
+            };
+            let Some(to) = view[to_row].track() else {
+                return;
+            };
+            (idx, to)
         };
-        let to_row = (from_row as i32 + delta).clamp(0, rows_len as i32 - 1) as usize;
-        if to_row == from_row {
-            return;
-        }
-        let to = if from_now { to_row } else { self.rows[to_row] };
         let target = if live {
             &mut self.playlist
         } else {
@@ -833,11 +941,15 @@ impl App {
             self.error = Some(e.to_string());
             return;
         }
+        self.rebuild_rows();
+        // Follow the moved track rather than the row number: the view may
+        // have placed it somewhere else entirely.
         if from_now {
-            self.now_state.select(Some(to_row));
-        } else {
-            self.rebuild_rows();
-            self.track_state.select(Some(to_row));
+            if let Some(row) = self.now_row_of(to) {
+                self.now_state.select(Some(row));
+            }
+        } else if let Some(row) = self.row_of(to) {
+            self.track_state.select(Some(row));
         }
         if live {
             self.queue.note_swapped(idx, to);

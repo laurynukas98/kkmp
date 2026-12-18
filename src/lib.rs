@@ -6,12 +6,15 @@ pub mod cover;
 pub mod cue;
 pub mod decode;
 pub mod error;
+pub mod flac;
+pub mod m3u;
 pub mod mpris;
 pub mod playlist;
 pub mod queue;
 pub mod scanner;
 pub mod session;
 pub mod storage;
+pub mod stream;
 pub mod track;
 pub mod ui;
 

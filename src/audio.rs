@@ -62,6 +62,9 @@ pub enum Event {
     Finished { path: PathBuf },
     /// The file could not be opened or decoded.
     DecodeFailed { path: PathBuf },
+    /// A seek was attempted but did not land: the format has no usable
+    /// seek table, or the reader refused the position.
+    SeekFailed { path: PathBuf },
 }
 
 /// Cross-thread state: atomics plus one tiny mutex, so the UI thread can never
@@ -75,8 +78,14 @@ struct Shared {
     /// solid 7z entry): the UI paints a loading screen over the silence.
     loading: AtomicBool,
     audio_dead: AtomicBool,
+    /// True when the worker thread died of a panic rather than a clean exit:
+    /// the no-device banner would be a lie here, so the UI says so instead.
+    worker_lost: AtomicBool,
     volume_permille: AtomicU64,
     audio_error: Mutex<Option<String>>,
+    /// What a live stream most recently said it is playing. Cleared whenever
+    /// a new track loads, so a file never inherits the last station's title.
+    radio_meta: Arc<Mutex<Option<crate::stream::RadioMeta>>>,
     /// Latest spectrum for the header equalizer, published by the playback
     /// thread and read once per UI frame. An Arc so the sample tap on the
     /// playback thread can hold a handle.
@@ -496,7 +505,10 @@ impl Audio {
             Ok((stream, out)) => match Sink::try_new(&out) {
                 Ok(sink) => {
                     let shared_w = Arc::clone(&shared);
-                    handle = Some(thread::spawn(move || worker(rx, etx, shared_w, sink)));
+                    let shared_banner = Arc::clone(&shared);
+                    handle = Some(thread::spawn(move || {
+                        worker_guarded(&shared_banner, || worker(rx, etx, shared_w, sink))
+                    }));
                     stream_keep = Some(stream);
                 }
                 Err(e) => {
@@ -680,8 +692,20 @@ impl Audio {
         lock(&self.shared.audio_error).clone()
     }
 
+    /// What the live stream currently says is playing, if it has said
+    /// anything yet. None for files and for stations still connecting.
+    pub fn radio_meta(&self) -> Option<crate::stream::RadioMeta> {
+        lock(&self.shared.radio_meta).clone()
+    }
+
     pub fn audio_dead(&self) -> bool {
         self.shared.audio_dead.load(Ordering::SeqCst)
+    }
+
+    /// True when the worker thread died of a panic: playback is over, and no
+    /// command sent to it will ever run again.
+    pub fn worker_lost(&self) -> bool {
+        self.shared.worker_lost.load(Ordering::SeqCst)
     }
 
     /// Non-blocking drain of worker events.
@@ -735,6 +759,32 @@ impl Drop for Audio {
 
 const TICK: Duration = Duration::from_millis(60);
 
+/// Runs the worker loop, containing a panic. Symphonia and the archive
+/// readers are third-party code on this thread, and a corrupt file can take
+/// the thread down mid-playback: without this, the sink drops, the sound
+/// stops, and the UI keeps showing a frozen "playing" state forever. The
+/// flags below are what the no-device path sets, so the banner the UI draws
+/// already knows how to say playback has stopped.
+fn worker_guarded(shared: &Arc<Shared>, work: impl FnOnce()) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    if let Err(payload) = outcome {
+        let msg = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_else(|| "no message".to_string());
+        *lock(&shared.audio_error) = Some(msg);
+        shared.worker_lost.store(true, Ordering::SeqCst);
+        shared.audio_dead.store(true, Ordering::SeqCst);
+        // Nothing will move again: a stale position must not sit there
+        // pretending to be current, and a load caught mid-flight must not
+        // leave the loading screen up forever.
+        shared.playing.store(NONE, Ordering::SeqCst);
+        shared.position_ms.store(0, Ordering::SeqCst);
+        shared.loading.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The audio worker: owns the device stream + sink for its whole life, and is
 /// the only thread that calls the blocking rodio APIs.
 fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: Sink) {
@@ -785,10 +835,13 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
             }
             Phase::Load(track) => {
                 let TrackRef { path, entry, span } = track;
+                // A new track replaces whatever the last stream said it was
+                // playing; files simply leave the slot empty.
+                *lock(&shared.radio_meta) = None;
                 // From here until the source is appended the track is loading:
                 // a solid 7z entry can take seconds to decompress.
                 shared.loading.store(true, Ordering::SeqCst);
-                match open_decoder(&path, entry.as_deref()) {
+                match open_decoder(&path, entry.as_deref(), &shared) {
                     Some(dec) => {
                         current = Some(TrackRef { path, entry, span });
                         // Pause *before* appending, not after: a fresh rodio
@@ -821,7 +874,16 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
                             sink.play();
                         }
                         if let Some(pos) = pending_seek.take() {
-                            let _ = sink.try_seek(pos);
+                            // A seek that does not land must not pass in
+                            // silence: the bar snapping back alone reads as
+                            // a broken keyboard.
+                            if sink.try_seek(pos).is_err() {
+                                if let Some(t) = current.as_ref() {
+                                    let _ = events.send(Event::SeekFailed {
+                                        path: t.path.clone(),
+                                    });
+                                }
+                            }
                         }
                     }
                     None => {
@@ -845,8 +907,12 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
                 // `Sink::try_seek` *parks* the seek on an empty sink and
                 // applies it to the next source appended, so a seek that
                 // slipped past a Stop would teleport the following track.
-                if current.is_some() {
-                    let _ = sink.try_seek(pos);
+                if let Some(t) = current.as_ref() {
+                    if sink.try_seek(pos).is_err() {
+                        let _ = events.send(Event::SeekFailed {
+                            path: t.path.clone(),
+                        });
+                    }
                 }
             } else {
                 pending_seek = Some(pos);
@@ -948,8 +1014,17 @@ fn handle_cmd(
 /// panic and the misdetection; anything that cannot be opened comes back as
 /// `None`, which `Phase::Load` turns into `Event::DecodeFailed` so the user
 /// sees a message and the rest of the playlist still plays.
-fn open_decoder(path: &Path, entry: Option<&str>) -> Option<crate::decode::FileSource> {
+fn open_decoder(
+    path: &Path,
+    entry: Option<&str>,
+    shared: &Arc<Shared>,
+) -> Option<crate::decode::FileSource> {
     match entry {
+        // A stream URL: connect, strip the metadata blocks out of the byte
+        // flow, and hand the audio bytes to the same demuxer files use.
+        None if crate::stream::is_stream(path) => {
+            crate::stream::file_source(&path.to_string_lossy(), shared.radio_meta.clone()).ok()
+        }
         None => crate::decode::FileSource::open(path).ok(),
         Some(entry) => {
             // Streamed straight out of the archive - nothing touches the disk
@@ -1284,5 +1359,30 @@ mod viz_tests {
         .join()
         .ok();
         assert_eq!(*lock(&m), 7);
+    }
+
+    /// A decoder panic on a corrupt file must not leave the UI frozen on a
+    /// "playing" state: the guard sets the same flags the no-device path
+    /// uses, so the banner says playback stopped instead of lying.
+    #[test]
+    fn a_panicking_worker_is_contained_rather_than_freezing_the_ui() {
+        // Keep the expected panic off the test output.
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let shared = std::sync::Arc::new(Shared::default());
+        shared.playing.store(2, Ordering::SeqCst);
+        shared.loading.store(true, Ordering::SeqCst);
+        worker_guarded(&shared, || panic!("decoder blew up on a corrupt file"));
+        std::panic::set_hook(prev);
+
+        assert!(shared.worker_lost.load(Ordering::SeqCst));
+        assert!(shared.audio_dead.load(Ordering::SeqCst));
+        // No phantom playing state, no position pretending to be current,
+        // no loading screen hanging over the silence.
+        assert_eq!(shared.playing.load(Ordering::SeqCst), NONE);
+        assert_eq!(shared.position_ms.load(Ordering::SeqCst), 0);
+        assert!(!shared.loading.load(Ordering::SeqCst));
+        let err = lock(&shared.audio_error).clone().unwrap();
+        assert!(err.contains("decoder blew up"), "{err}");
     }
 }

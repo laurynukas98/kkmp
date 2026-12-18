@@ -2,8 +2,8 @@
 # One entry point for every check kkmp has. CI runs exactly this script, so a
 # green local run and a green CI run mean the same thing.
 #
-#   ./scripts/check.sh                 # fmt + clippy + the 76 headless tests
-#   ./scripts/check.sh --real-audio    # ...on a real sound card, incl. the ignored test (77)
+#   ./scripts/check.sh                 # fmt + clippy + the headless test suite
+#   ./scripts/check.sh --real-audio    # ...on a real sound card, incl. the ignored test
 #   ./scripts/check.sh --with-pty      # ...plus the real-TUI-in-a-real-pty driver (needs ffmpeg)
 #   ./scripts/check.sh --pty-only      # just the pty driver (what CI runs as step 2)
 #
@@ -61,10 +61,18 @@ if [ "$WITH_PTY" = 1 ]; then
   cargo build --release
   demo="${KKMP_DEMO:-$HOME/Music/Demo}"
   [ -d "$demo" ] || ./scripts/make-demo-library.sh "$demo"
+  # A leftover config dir restores the previous run's session, but frame 1 of
+  # the driver asserts a fresh startup scan: every run starts empty.
+  KKMP_CFG="${KKMP_CFG:-/tmp/kkmp-pty-check}"
+  rm -rf "$KKMP_CFG"
+  # The pty phase verifies the real environment, so it does not inherit the
+  # test suite's forced-silent mode: with a sound card the stream frame can
+  # prove the whole metadata path, and without one kkmp falls back to its
+  # simulated transport and the driver says so loudly.
   KKMP_BIN="$PWD/target/release/kkmp" \
   KKMP_FOLDER="$demo" \
-  KKMP_CFG="${KKMP_CFG:-/tmp/kkmp-pty-check}" \
-    python3 -u examples/ptydrive.py
+  KKMP_CFG="$KKMP_CFG" \
+    env -u KKMP_NO_AUDIO python3 -u examples/ptydrive.py
 fi
 
 echo "== all checks passed =="

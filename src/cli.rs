@@ -23,9 +23,11 @@ pub struct Options {
     pub new_playlist: Option<String>,
     pub start_paused: bool,
     pub shuffle: bool,
-    pub repeat: Repeat,
-    /// 0.0 - 1.0
-    pub volume: f32,
+    /// None when --repeat was not given, so a restored session keeps its own
+    /// mode instead of the default.
+    pub repeat: Option<Repeat>,
+    /// 0.0 - 1.0; None when --volume was not given, for the same reason.
+    pub volume: Option<f32>,
     pub config: PathBuf,
     /// Read durations/tags during the startup scan. On by default: it is what
     /// fills the Length column. `--no-probe` skips it for very large libraries.
@@ -51,8 +53,8 @@ impl Default for Options {
             new_playlist: None,
             start_paused: false,
             shuffle: false,
-            repeat: Repeat::Off,
-            volume: 1.0,
+            repeat: None,
+            volume: None,
             config: default_config_path(),
             probe: true,
             max_depth: 6,
@@ -94,7 +96,7 @@ pub fn parse<I: Iterator<Item = String>>(argv: &mut I) -> Result<Command> {
             "--shuffle" => opts.shuffle = true,
             "--repeat" => {
                 let v = value(argv, "--repeat")?;
-                opts.repeat = match v.as_str() {
+                opts.repeat = Some(match v.as_str() {
                     "off" | "none" => Repeat::Off,
                     "all" | "on" | "playlist" => Repeat::All,
                     "one" | "track" => Repeat::One,
@@ -103,7 +105,7 @@ pub fn parse<I: Iterator<Item = String>>(argv: &mut I) -> Result<Command> {
                             "--repeat takes off|all|one, got {other}"
                         )))
                     }
-                };
+                });
             }
             "--volume" => {
                 let raw = value(argv, "--volume")?;
@@ -114,7 +116,7 @@ pub fn parse<I: Iterator<Item = String>>(argv: &mut I) -> Result<Command> {
                 if !(0.0..=100.0).contains(&v) {
                     return Err(Error::Other("--volume must be between 0 and 100".into()));
                 }
-                opts.volume = v / 100.0;
+                opts.volume = Some(v / 100.0);
             }
             "--config" => opts.config = PathBuf::from(value(argv, "--config")?),
             "--probe" => opts.probe = true,
@@ -145,6 +147,13 @@ pub fn parse<I: Iterator<Item = String>>(argv: &mut I) -> Result<Command> {
     }
 
     opts.source = positional;
+    // --new names the startup *scan*; with nothing to scan there is nothing
+    // to save, and silence would hide the mistake.
+    if opts.new_playlist.is_some() && opts.source.is_none() {
+        return Err(Error::Other(
+            "--new needs a folder to scan: kkmp FOLDER --new NAME".into(),
+        ));
+    }
     Ok(Command::Run(opts))
 }
 
@@ -181,7 +190,8 @@ OPTIONS:
     --shuffle               Shuffle the queue
     --repeat <m>            off (default) | all | one
     --volume <0-100>        Start at this volume (default 100)
-    --config <path>         Playlist dir (default ~/.config/kkmp/playlists)
+    --config <path>         Playlist dir ($KKMP_HOME or the platform config
+                            dir, e.g. ~/.config/kkmp; see README)
     --probe                 (default) read durations/tags while scanning
     --no-probe              skip the metadata pass (fastest scan)
     --max-depth <n>         Folder scan depth (default 6)
@@ -193,3 +203,70 @@ OPTIONS:
 IN THE TUI:
     :help                   keys and commands
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_args(args: &[&str]) -> Result<Command> {
+        parse(&mut args.iter().map(|s| s.to_string()))
+    }
+
+    fn run(args: &[&str]) -> Options {
+        match parse_args(args).unwrap() {
+            Command::Run(o) => o,
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn flags_and_their_aliases_parse_the_same() {
+        let a = run(&["--load", "X"]);
+        let b = run(&["--load-playlist", "X"]);
+        assert_eq!(a.load, b.load, "the long alias means the same");
+        assert_eq!(a.load.as_deref(), Some("X"));
+
+        let folder = run(&["music", "--new", "Y"]);
+        let alias = run(&["music", "--new-playlist", "Y"]);
+        assert_eq!(folder.new_playlist, alias.new_playlist);
+        assert_eq!(folder.new_playlist.as_deref(), Some("Y"));
+
+        // The bare words work as subcommands too.
+        assert_eq!(parse_args(&["help"]).unwrap(), Command::Help);
+        assert_eq!(parse_args(&["version"]).unwrap(), Command::Version);
+    }
+
+    #[test]
+    fn double_dash_protects_folders_starting_with_a_dash() {
+        let o = run(&["--", "-not-a-flag"]);
+        assert_eq!(o.source, Some(PathBuf::from("-not-a-flag")));
+    }
+
+    #[test]
+    fn mistakes_are_named_back_at_the_user() {
+        // Two folders, an unknown option, a value-less flag at the end, a
+        // bad repeat mode, and an out-of-range volume.
+        assert!(parse_args(&["a", "b"]).is_err(), "one folder at most");
+        assert!(parse_args(&["--frobnicate"]).is_err());
+        assert!(parse_args(&["--volume"]).is_err(), "a value is required");
+        assert!(parse_args(&["--repeat", "loud"]).is_err());
+        assert!(parse_args(&["--volume", "101"]).is_err());
+        assert!(parse_args(&["--max-depth", "deep"]).is_err());
+    }
+
+    #[test]
+    fn repeat_accepts_its_synonyms() {
+        assert_eq!(run(&["--repeat", "track"]).repeat, Some(Repeat::One));
+        assert_eq!(run(&["--repeat", "none"]).repeat, Some(Repeat::Off));
+        assert_eq!(run(&["--repeat", "playlist"]).repeat, Some(Repeat::All));
+        assert_eq!(run(&[]).repeat, None, "absent stays absent");
+    }
+
+    #[test]
+    fn volume_reads_percent_signs_and_scales_to_zero_one() {
+        assert_eq!(run(&["--volume", "50"]).volume, Some(0.5));
+        assert_eq!(run(&["--volume", "50%"]).volume, Some(0.5));
+        assert_eq!(run(&["--volume", "0"]).volume, Some(0.0));
+        assert_eq!(run(&[]).volume, None, "absent stays absent");
+    }
+}
