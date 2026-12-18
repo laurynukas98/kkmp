@@ -147,6 +147,13 @@ pub fn parse<I: Iterator<Item = String>>(argv: &mut I) -> Result<Command> {
     }
 
     opts.source = positional;
+    // --new names the startup *scan*; with nothing to scan there is nothing
+    // to save, and silence would hide the mistake.
+    if opts.new_playlist.is_some() && opts.source.is_none() {
+        return Err(Error::Other(
+            "--new needs a folder to scan: kkmp FOLDER --new NAME".into(),
+        ));
+    }
     Ok(Command::Run(opts))
 }
 

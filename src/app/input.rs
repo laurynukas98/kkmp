@@ -685,13 +685,15 @@ impl App {
             AppCommand::Rename(name) => self.rename_playlist(&name),
             AppCommand::Delete(name) => {
                 if self.confirm_remove.is_none() {
-                    self.confirm_remove = Some(
-                        self.playlist_names
-                            .iter()
-                            .position(|n| n == &name)
-                            .unwrap_or(usize::MAX),
-                    );
-                    self.status = format!("Delete playlist {name}? press y to confirm");
+                    // Only a playlist that exists can be confirmed away: an
+                    // unknown name is reported, not a prompt that does nothing.
+                    match self.playlist_names.iter().position(|n| n == &name) {
+                        Some(idx) => {
+                            self.confirm_remove = Some(idx);
+                            self.status = format!("Delete playlist {name}? press y to confirm");
+                        }
+                        None => self.error = Some(format!("no playlist named {name}")),
+                    }
                 }
             }
             AppCommand::Play => self.play_selected(),
@@ -706,7 +708,11 @@ impl App {
             AppCommand::Stop => self.stop(),
             AppCommand::Next => self.next_track(),
             AppCommand::Previous => self.previous_track(),
-            AppCommand::Restart => self.audio.seek(Duration::ZERO),
+            AppCommand::Restart => {
+                if self.playing_or_error() {
+                    self.seek_to(Duration::ZERO);
+                }
+            }
             AppCommand::SeekTo(secs) => self.jump_to_seconds(secs),
             AppCommand::SeekBy(delta) => self.seek_by(delta),
             AppCommand::Volume(v) => {

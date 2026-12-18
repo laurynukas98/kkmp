@@ -107,8 +107,26 @@ pub fn parse_command(line: &str, current_filter: &str) -> std::result::Result<Ap
                 None => return Err(format!("cannot read a time in :seek {rest}")),
             }
         }
-        "fwd" | "forward" => AppCommand::SeekBy(parse_clock(rest).unwrap_or(10) as i64),
-        "back" | "rewind" => AppCommand::SeekBy(-(parse_clock(rest).unwrap_or(10) as i64)),
+        "fwd" | "forward" => {
+            // A bare ":fwd" steps the default ten seconds; an unreadable
+            // number is a mistake, reported like every other bad argument.
+            let secs = if rest.trim().is_empty() {
+                10
+            } else {
+                parse_clock(rest.trim())
+                    .ok_or_else(|| format!("cannot read a time in :fwd {rest}"))?
+            };
+            AppCommand::SeekBy(secs as i64)
+        }
+        "back" | "rewind" => {
+            let secs = if rest.trim().is_empty() {
+                10
+            } else {
+                parse_clock(rest.trim())
+                    .ok_or_else(|| format!("cannot read a time in :back {rest}"))?
+            };
+            AppCommand::SeekBy(-(secs as i64))
+        }
         "vol" | "volume" => {
             if rest.is_empty() {
                 return Err("vol needs a number, e.g. :vol 50".into());
@@ -256,6 +274,12 @@ mod command_tests {
             ":fwd with no argument uses the default step"
         );
         assert!(cmd(":seek nonsense").is_err());
+        // An unreadable step is reported like every other bad argument,
+        // not silently replaced by the default.
+        assert!(cmd(":fwd abc").is_err());
+        assert!(cmd(":back xyz").is_err());
+        assert_eq!(cmd(":fwd 30"), Ok(AppCommand::SeekBy(30)));
+        assert_eq!(cmd(":back 30"), Ok(AppCommand::SeekBy(-30)));
     }
 
     #[test]
@@ -387,6 +411,18 @@ mod command_tests {
         );
         let over = ["--volume", "120"].iter().map(|s| s.to_string());
         assert!(crate::cli::parse(&mut over.into_iter()).is_err());
+        // --new names the startup scan: without a folder there is nothing
+        // to save, and the mistake must not pass in silence.
+        let new_alone = ["--new", "X"].iter().map(|s| s.to_string());
+        assert!(
+            crate::cli::parse(&mut new_alone.into_iter()).is_err(),
+            "--new without a folder is refused"
+        );
+        let new_with = ["--new", "X", "folder"].iter().map(|s| s.to_string());
+        match crate::cli::parse(&mut new_with.into_iter()).unwrap() {
+            crate::cli::Command::Run(o) => assert_eq!(o.new_playlist.as_deref(), Some("X")),
+            other => panic!("expected Run, got {other:?}"),
+        }
         let good = ["--help"].iter().map(|s| s.to_string());
         assert_eq!(
             crate::cli::parse(&mut good.into_iter()).unwrap(),

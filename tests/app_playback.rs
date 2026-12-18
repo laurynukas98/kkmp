@@ -2037,6 +2037,41 @@ fn declining_the_playlist_delete_prompt_changes_nothing() {
     assert!(a.store.load("Beta").is_ok());
 }
 
+/// Type a `:command` and submit it, exactly like a user would.
+fn command(a: &mut App, text: &str) {
+    a.on_key(key(KeyCode::Char(':')));
+    for c in text.chars() {
+        a.on_key(key(KeyCode::Char(c)));
+    }
+    a.on_key(key(KeyCode::Enter));
+}
+
+#[test]
+fn deleting_an_unknown_playlist_reports_instead_of_prompting() {
+    let mut a = two_playlists("delete-ghost");
+    command(&mut a, "delete Ghost");
+    assert_eq!(a.confirm_remove, None, "there is nothing to confirm");
+    let err = a.error.clone().unwrap_or_default();
+    assert!(err.contains("Ghost"), "the name is echoed back: {err:?}");
+    assert_eq!(a.playlist_names.len(), 2);
+}
+
+#[test]
+fn restart_when_nothing_is_playing_says_so() {
+    let mut a = loaded("restart-idle");
+    command(&mut a, "restart");
+    assert_eq!(
+        a.error.clone().unwrap_or_default(),
+        "nothing is playing",
+        "an idle restart must say so, not seek into the void"
+    );
+
+    // While playing it rewinds to the start instead.
+    a.audio.set_playing_index(0);
+    command(&mut a, "restart");
+    assert_eq!(a.status, "Seek 0:00", "the position really moved back");
+}
+
 #[test]
 fn the_menu_key_opens_the_delete_menu_on_the_playlists_tab() {
     // `m` used to be a no-op there; the same key now reaches the same menu.
