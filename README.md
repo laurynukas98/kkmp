@@ -86,6 +86,10 @@ Nothing to test with? Generate a demo library (needs ffmpeg):
 kkmp ~/Music/Demo --new demo
 ```
 
+Every run regenerates it: two artists in mixed codecs, untagged and broken
+files, an album jacket image, a cue sheet that splits one image into three
+pseudo-tracks, and an archive that plays like a folder.
+
 ### Command line
 
 ```

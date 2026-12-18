@@ -60,6 +60,40 @@ make_track 196.00 26 "Second Scene"   "Autechre" "elsequad"     1 2024 m4a  "$DE
 make_track 220.00 18 "Second Last"    "Autechre" "elsequad"     2 2024 flac "$DEST/Autechre/elsequad/02"
 make_track 246.94 21 "Gpr on 1-8"     "Autechre" "elsequad"     3 2024 ogg  "$DEST/Autechre/elsequad/03"
 
+# --- The features the library exists to show off ----------------------------
+# An album jacket: kkmp picks conventional names up next to the music.
+ffmpeg -v error -f lavfi -i "testsrc2=s=300x300:d=1" -frames:v 1 -y \
+  "$DEST/Plaid/Scifi Messages/cover.jpg"
+printf '  %-12s %s\n' "jpg" "$DEST/Plaid/Scifi Messages/cover.jpg  (album jacket: conventional name next to the music)"
+
+# A cue sheet splits one image into pseudo-tracks.
+mkdir -p "$DEST/Ensemble"
+ffmpeg -v error -f lavfi -i "sine=frequency=220:sample_rate=22050:duration=60" \
+  -c:a flac -y "$DEST/Ensemble/live.flac"
+cat > "$DEST/Ensemble/live.cue" <<'CUE'
+PERFORMER "Demo Ensemble"
+ALBUM "Live at the Demo"
+FILE "live.flac" WAVE
+  TRACK 01 AUDIO
+    TITLE "Opening"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "Middle"
+    INDEX 01 00:20:00
+  TRACK 03 AUDIO
+    TITLE "Closing"
+    INDEX 01 00:40:00
+CUE
+printf '  %-12s %s\n' "cue" "$DEST/Ensemble/live.cue  (splits live.flac into three pseudo-tracks)"
+
+# An archive plays like a folder: two short tracks zipped together.
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+make_track 329.63 8 "Zip One" "Archive" "Shorts" 1 2024 mp3 "$tmp/one"
+make_track 392.00 8 "Zip Two" "Archive" "Shorts" 2 2024 mp3 "$tmp/two"
+(cd "$tmp" && zip -q "$DEST/Ensemble/shorts.zip" one.mp3 two.mp3)
+printf '  %-12s %s\n' "zip" "$DEST/Ensemble/shorts.zip  (two tracks inside one archive)"
+
 # --- Deliberate problems, to show how kkmp handles bad data ----------------
 echo "generating the deliberately broken files"
 # No tags at all: kkmp should fall back to the file name.
