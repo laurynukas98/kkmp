@@ -2667,3 +2667,20 @@ fn a_station_selected_in_the_list_plays() {
         "the station starts playing"
     );
 }
+
+/// A station that never connected is not a corrupt file: the error names the
+/// station the playlist gave it, and says the stream did not answer.
+#[test]
+fn a_station_that_never_connected_says_unreachable() {
+    let mut a = app("dead-station", 1);
+    let mut station = music_player::track::Track::new("http://radio.example/dead");
+    station.title = Some("Station Nine".into());
+    a.playlist.add(station);
+    a.queue.note_added();
+    a.rebuild_rows();
+    let path = a.playlist.tracks[1].path.clone();
+    a.handle_audio_event(music_player::audio::Event::DecodeFailed { path });
+    let err = a.error.expect("the failure must be reported");
+    assert!(err.contains("Station Nine"), "{err}");
+    assert!(err.contains("unreachable"), "{err}");
+}

@@ -469,11 +469,26 @@ impl App {
                 if is_current {
                     self.audio.clear_playing_index();
                 }
-                let name = path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| path.display().to_string());
-                self.error = Some(format!("cannot play {name} (unsupported or corrupt)"));
+                // A station that never connected is not "corrupt": say what
+                // actually happened, under the name the playlist gave it.
+                let (name, reason) = if crate::stream::is_stream(&path) {
+                    let station = self
+                        .playlist
+                        .tracks
+                        .iter()
+                        .find(|t| t.path == path)
+                        .map(|t| t.display_title())
+                        .unwrap_or_else(|| path.to_string_lossy().to_string());
+                    (station, String::from("station unreachable"))
+                } else {
+                    (
+                        path.file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.display().to_string()),
+                        String::from("unsupported or corrupt"),
+                    )
+                };
+                self.error = Some(format!("cannot play {name} ({reason})"));
                 self.status = "Stopped after a decode error".into();
             }
             Event::SeekFailed { path } => {
