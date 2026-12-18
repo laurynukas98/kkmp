@@ -274,6 +274,9 @@ pub struct App {
     pub dirty: bool,
     pub quit: bool,
     pub help: bool,
+    /// How far down the help overlay is scrolled; the overlay is taller than
+    /// most terminals, so it scrolls instead of cutting itself off.
+    pub help_offset: u16,
     pub show_path: bool,
     /// The open track context menu, if any.
     pub menu: Option<Menu>,
@@ -362,6 +365,7 @@ impl App {
             mpris_seeks: 0,
             quit: false,
             help: false,
+            help_offset: 0,
             show_path: false,
             seed,
             probe,

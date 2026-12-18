@@ -2073,6 +2073,34 @@ fn restart_when_nothing_is_playing_says_so() {
 }
 
 #[test]
+fn the_help_overlay_scrolls_instead_of_cutting_off() {
+    let mut a = loaded("help-scroll");
+    a.on_key(key(KeyCode::Char('?')));
+    assert!(a.help);
+    assert_eq!(a.help_offset, 0, "opening starts at the top");
+
+    a.on_key(key(KeyCode::Char('j')));
+    assert_eq!(a.help_offset, 1, "j scrolls the overlay");
+    a.on_key(key(KeyCode::Char('k')));
+    a.on_key(key(KeyCode::Char('k')));
+    assert_eq!(a.help_offset, 0, "the top clamps at zero");
+    a.on_key(key(KeyCode::Char('G')));
+    assert_eq!(a.help_offset, u16::MAX, "G jumps to the end");
+    a.on_key(key(KeyCode::Char('g')));
+    assert_eq!(a.help_offset, 0);
+
+    // The list behind the overlay must not move while it scrolls.
+    let before = a.track_state.selected();
+    a.on_key(key(KeyCode::Char('j')));
+    assert_eq!(a.track_state.selected(), before);
+
+    // Reopening through a command starts at the top again.
+    a.help_offset = 7;
+    command(&mut a, "help");
+    assert_eq!(a.help_offset, 0, ":help reopens at the top");
+}
+
+#[test]
 fn the_menu_key_opens_the_delete_menu_on_the_playlists_tab() {
     // `m` used to be a no-op there; the same key now reaches the same menu.
     let mut a = two_playlists("playlist-menu-key");

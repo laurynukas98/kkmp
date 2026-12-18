@@ -302,6 +302,42 @@ impl App {
             return;
         }
 
+        // While the help overlay is open, navigation keys scroll it instead
+        // of reaching the list behind: it is taller than most terminals and
+        // used to silently cut off its own command list.
+        if self.help {
+            let scrolled = match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.help_offset = self.help_offset.saturating_sub(1);
+                    true
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.help_offset = self.help_offset.saturating_add(1);
+                    true
+                }
+                KeyCode::PageUp => {
+                    self.help_offset = self.help_offset.saturating_sub(10);
+                    true
+                }
+                KeyCode::PageDown => {
+                    self.help_offset = self.help_offset.saturating_add(10);
+                    true
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    self.help_offset = 0;
+                    true
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    self.help_offset = u16::MAX;
+                    true
+                }
+                _ => false,
+            };
+            if scrolled {
+                return;
+            }
+        }
+
         // Global keys.
         match key.code {
             KeyCode::Char(':') => {
@@ -316,6 +352,9 @@ impl App {
             }
             KeyCode::Char('?') => {
                 self.help = !self.help;
+                if self.help {
+                    self.help_offset = 0;
+                }
                 return;
             }
             KeyCode::Esc => {
@@ -660,7 +699,10 @@ impl App {
 
     pub(crate) fn exec(&mut self, cmd: AppCommand) {
         match cmd {
-            AppCommand::Help => self.help = true,
+            AppCommand::Help => {
+                self.help = true;
+                self.help_offset = 0;
+            }
             AppCommand::Quit { force } => {
                 if self.dirty && !force {
                     self.error = Some(UNSAVED_GUIDE.into());

@@ -149,7 +149,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.hits = hits;
 
     if app.help {
-        draw_help(f, area);
+        draw_help(f, area, app.help_offset);
     }
     if let Some(e) = &app.shown_error {
         draw_notice(f, e, area, Color::Red, " error ");

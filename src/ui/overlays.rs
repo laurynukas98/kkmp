@@ -167,18 +167,22 @@ pub(crate) fn draw_context_menu(
     }
 }
 
-pub(crate) fn draw_help(f: &mut Frame, area: Rect) {
+pub(crate) fn draw_help(f: &mut Frame, area: Rect, offset: u16) {
     let lines = help_lines();
     let w = (area.width.saturating_sub(4)).min(96);
     let h = (lines.len() as u16 + 2).min(area.height.saturating_sub(2));
+    // The overlay is usually taller than the terminal: show the window the
+    // offset points at instead of silently dropping the tail.
+    let inner = h.saturating_sub(2) as usize;
+    let start = (offset as usize).min(lines.len().saturating_sub(inner));
     let popup = center_rect(w, h, area);
     f.render_widget(Clear, popup);
     f.render_widget(
-        Paragraph::new(lines)
+        Paragraph::new(lines[start..].to_vec())
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(" keys and commands (press ? again to close) ")
+                    .title(" keys and commands (j/k or PgUp/PgDn scroll, ? closes) ")
                     .border_style(Style::default().fg(Color::Cyan)),
             )
             .wrap(Wrap { trim: false })

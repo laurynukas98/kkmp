@@ -216,7 +216,10 @@ def main():
     drain(0.9)
     print("\n=== FRAME 5: :help ===")
     print("\n".join(scr.lines()[-16:]))
-    expect(":help lists the real commands", ":add FOLDER", scr.text())
+    expect(":help opens on the keys", "space / c", scr.text())
+    send(["G"])  # the overlay is taller than the screen: scroll to the end
+    drain(0.3)
+    expect("help scrolls to its command list", ":add FOLDER", scr.text())
 
     send(["\x1b"])
     send([":badcmd"])
