@@ -233,7 +233,7 @@ pub(crate) fn help_lines() -> Vec<Line<'static>> {
         ),
         (
             "mouse, header",
-            "click shuffle to toggle it, click repeat to cycle off -> all -> one",
+            "click shuffle to toggle it, click repeat to cycle off -> all -> one, click volume to mute/unmute",
         ),
         (
             "right-click header",
@@ -600,17 +600,25 @@ mod tests {
         draw_at(&mut app, 100, 24);
         let mut sh = None;
         let mut rp = None;
+        let mut vo = None;
         for c in 0..100u16 {
             match app.hits.at(c, 0).map(|(_, h)| h) {
                 Some(Hit::Shuffle) => sh = Some(c),
                 Some(Hit::Repeat) => rp = Some(c),
+                Some(Hit::Vol) => vo = Some(c),
                 _ => {}
             }
         }
-        let (sh, rp) = (sh.expect("shuffle rect"), rp.expect("repeat rect"));
-        // Right-aligned: the vol part sits between the repeat word and the edge.
+        let (sh, rp, vo) = (
+            sh.expect("shuffle rect"),
+            rp.expect("repeat rect"),
+            vo.expect("volume rect"),
+        );
+        // The scan keeps the last column each rect covers: right-aligned,
+        // so the volume part ends exactly at the screen's right edge.
         assert!(sh < rp, "shuffle precedes repeat");
-        assert!(rp + 10 < 100, "state line ends inside the screen");
+        assert!(rp < vo, "volume follows repeat");
+        assert_eq!(vo, 99, "the state line ends at the right edge");
     }
 
     #[test]

@@ -137,7 +137,7 @@ Press `?` in the app at any time for the full overlay.
 
 The mouse works too: click to select, double-click to play or open,
 click/drag the progress bar to seek, click tabs and the header's shuffle /
-repeat, wheel scrolls, right-click a track for its context menu, right-click
+repeat / volume (mute), wheel scrolls, right-click a track for its context menu, right-click
 a playlist in the Playlists tab to delete it, and right-click the table
 header for the column and grouping menu.
 

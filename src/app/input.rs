@@ -92,6 +92,10 @@ impl App {
                 self.cycle_repeat();
                 true
             }
+            Hit::Vol => {
+                self.toggle_mute();
+                true
+            }
             Hit::PlaylistRow(i) => {
                 self.playlists_state.select(Some(i));
                 if double {

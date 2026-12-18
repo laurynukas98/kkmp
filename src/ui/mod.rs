@@ -50,6 +50,8 @@ pub enum Hit {
     Shuffle,
     /// The repeat indicator in the header: cycles off -> all -> one.
     Repeat,
+    /// The volume indicator in the header: toggles mute.
+    Vol,
     PlaylistRow(usize),
     TrackRow(usize),
     NowRow(usize),
@@ -334,6 +336,16 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
             },
             Hit::Repeat,
         );
+        let vo_w = vo.chars().count() as u16;
+        hits.push(
+            Rect {
+                x: x0 + sh_w + 2 + rp_w + 2,
+                y: area.y,
+                width: vo_w,
+                height: 1,
+            },
+            Hit::Vol,
+        );
         let hov = |h: Hit| app.hover == Some(h);
         let part = |s: &str, hovered: bool| {
             let mut style = Style::default().fg(Color::Cyan);
@@ -347,7 +359,7 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
             Span::raw("  "),
             part(&rp, hov(Hit::Repeat)),
             Span::raw("  "),
-            Span::styled(vo, Style::default().fg(Color::Cyan)),
+            part(&vo, hov(Hit::Vol)),
         ]);
         f.render_widget(
             Paragraph::new(line).alignment(ratatui::layout::Alignment::Right),

@@ -2556,3 +2556,29 @@ fn a_seek_that_did_not_land_says_so() {
     });
     assert!(a.status.is_empty(), "stale seek failure: {}", a.status);
 }
+
+/// The header's volume part is the third click target: it looks exactly like
+/// the shuffle/repeat toggles, so clicking it has to do something - mute.
+#[test]
+fn clicking_the_header_volume_mutes_and_unmutes() {
+    fn vol_rect(a: &App) -> ratatui::layout::Rect {
+        *a.hits
+            .entries()
+            .iter()
+            .find(|(_, h)| matches!(h, music_player::ui::Hit::Vol))
+            .map(|(r, _)| r)
+            .expect("volume must be a click target")
+    }
+
+    let mut a = app("vol-click", 1);
+    draw_hits(&mut a);
+    let r = vol_rect(&a);
+    assert!(a.on_mouse(click(r.x + r.width / 2, 0)));
+    assert!(a.muted_from.is_some(), "clicking vol should mute");
+    assert_eq!(a.status, "Muted");
+
+    // The label became "muted": the rect moved, and clicking again unmutes.
+    let r = vol_rect(&a);
+    assert!(a.on_mouse(click(r.x + r.width / 2, 0)));
+    assert!(a.muted_from.is_none(), "clicking vol again should unmute");
+}
