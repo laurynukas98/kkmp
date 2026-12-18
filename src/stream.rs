@@ -835,20 +835,27 @@ mod tests {
                 .next()
                 .expect("a connection")
                 .expect("accepted");
-            // Drain the request so the client's write never blocks.
-            let mut byte = [0u8; 1];
-            let mut seen = Vec::new();
-            while seen.len() < 4096 {
-                if stream.read(&mut byte).unwrap_or(0) == 0 {
-                    break;
-                }
-                seen.push(byte[0]);
-                if seen.ends_with(b"\r\n\r\n") {
-                    break;
-                }
-            }
+            drain_request(&mut stream);
             respond(stream);
         })
+    }
+
+    /// Read the request up to its blank line. Draining matters twice over:
+    /// the client's write never blocks, and the close that follows never
+    /// lands on unread bytes - which on Windows resets the connection (os
+    /// error 10054) and can eat a response the client has not read yet.
+    fn drain_request(stream: &mut TcpStream) {
+        let mut byte = [0u8; 1];
+        let mut seen = Vec::new();
+        while seen.len() < 4096 {
+            if stream.read(&mut byte).unwrap_or(0) == 0 {
+                break;
+            }
+            seen.push(byte[0]);
+            if seen.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
     }
 
     fn new_listener() -> TcpListener {
@@ -1276,6 +1283,11 @@ mod tests {
                 let Some(Ok(mut stream)) = listener.incoming().next() else {
                     break;
                 };
+                // Drain before answering: closing on an unread request
+                // resets the connection on Windows, and the reset races
+                // the 302 the client is about to read - the loop cap would
+                // then surface as an Io error instead of the refused status.
+                drain_request(&mut stream);
                 let _ = stream.write_all(
                     format!("HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{port}/x\r\n\r\n")
                         .as_bytes(),

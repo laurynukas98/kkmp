@@ -1495,6 +1495,23 @@ fn shuffle_round_trip_keeps_the_track_actually_playing() {
     );
 }
 
+/// Tick until the metadata pass finishes, or `timeout` elapses.
+///
+/// Counting ticks instead of wall time races the worker pool: an empty tick
+/// costs microseconds, so on a slow or loaded runner a fixed count can run
+/// out before the workers have probed a single file (which is exactly how
+/// the Windows lane caught this).
+fn tick_until_probe_done(a: &mut App, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while a.probe_running() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        a.tick();
+    }
+    true
+}
+
 #[test]
 fn threaded_probe_pass_fills_metadata() {
     let dir = fixture("probe-threads");
@@ -1510,13 +1527,10 @@ fn threaded_probe_pass_fills_metadata() {
     );
     a.add_folder(&dir);
     assert!(a.probe_running(), "adding with --probe starts the pass");
-    for _ in 0..2000 {
-        a.tick();
-        if !a.probe_running() {
-            break;
-        }
-    }
-    assert!(!a.probe_running(), "the metadata pass must finish");
+    assert!(
+        tick_until_probe_done(&mut a, Duration::from_secs(30)),
+        "the metadata pass must finish"
+    );
     let tracks = &a.playlist.tracks;
     assert_eq!(tracks.len(), 40);
     assert!(
@@ -1542,13 +1556,10 @@ fn a_removal_mid_probe_never_lands_tags_on_another_track() {
     // Yank a track before any result is read: every index after it shifts by
     // one, so the in-flight results now point at different files.
     a.remove_track(5, true);
-    for _ in 0..2000 {
-        a.tick();
-        if !a.probe_running() {
-            break;
-        }
-    }
-    assert!(!a.probe_running(), "the metadata pass must finish");
+    assert!(
+        tick_until_probe_done(&mut a, Duration::from_secs(30)),
+        "the metadata pass must finish"
+    );
     // Nothing may land on a track whose file it was not probed for: every
     // index after the removal shifted by one, so those in-flight results
     // must be dropped rather than written onto an unrelated track. (Whether
