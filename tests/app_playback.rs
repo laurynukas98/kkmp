@@ -2161,15 +2161,19 @@ fn tagged_app(name: &str) -> App {
     a
 }
 
-/// The separator labels of the display list, in order.
-fn headers(a: &App) -> Vec<String> {
-    a.view
-        .iter()
+/// The separator labels of a display list, in order.
+fn headers_in(view: &[ViewRow]) -> Vec<String> {
+    view.iter()
         .filter_map(|r| match r {
             ViewRow::Header(s) => Some(s.clone()),
             ViewRow::Track(_) => None,
         })
         .collect()
+}
+
+/// The separator labels of the Tracks tab's display list, in order.
+fn headers(a: &App) -> Vec<String> {
+    headers_in(&a.view)
 }
 
 #[test]
@@ -2297,6 +2301,79 @@ fn the_group_command_switches_the_view_and_says_so() {
 }
 
 #[test]
+fn the_now_playing_view_groups_like_the_tracks_view() {
+    let mut a = tagged_app("now-group");
+    // Flat until grouping is asked for.
+    assert_eq!(a.now_view.len(), 4);
+    assert!(a.now_view.iter().all(|r| r.track().is_some()));
+
+    a.set_grouping(GroupBy::Artist);
+    assert_eq!(headers_in(&a.now_view), vec!["Alpha", "Beta", "Gamma"]);
+    assert_eq!(a.now_view.len(), 7, "4 tracks + 3 separators");
+
+    // Turning it off again flattens the list.
+    command(&mut a, "group off");
+    assert!(a.now_view.iter().all(|r| r.track().is_some()));
+}
+
+#[test]
+fn the_now_playing_selection_names_a_view_row() {
+    let mut a = tagged_app("now-sel");
+    a.set_grouping(GroupBy::Artist);
+    // Track 0 is Beta Two: its row sits under the Beta separator, not at
+    // playlist position 0. The selection must name the row, and the track
+    // behind it must survive the round trip.
+    a.queue.jump_to(0);
+    a.sync_selection_to_now_playing();
+    let row = a.now_state.selected().expect("a selection");
+    assert_eq!(a.selected_now_track(), Some(0));
+    assert!(matches!(a.now_view[row], ViewRow::Track(0)));
+    assert_eq!(a.now_row_of(0), Some(row));
+}
+
+#[test]
+fn moving_on_the_now_playing_tab_stays_inside_the_group() {
+    let mut a = tagged_app("now-move");
+    a.set_grouping(GroupBy::Artist);
+    // Rows: [H(Alpha), T1, T2, H(Beta), T0, H(Gamma), T3]; the selection
+    // sits on Alpha One.
+    a.now_state.select(Some(1));
+    assert_eq!(a.selected_now_track(), Some(1));
+    a.move_selected(1, true);
+    // Alpha One and Alpha Two swapped inside the Alpha group...
+    assert_eq!(a.playlist.tracks[1].display_title(), "Alpha Two");
+    assert_eq!(a.playlist.tracks[2].display_title(), "Alpha One");
+    // ...and the selection followed the track it swapped with.
+    assert_eq!(a.selected_now_track(), Some(2));
+
+    // At the first track of a group, moving up does nothing but say so.
+    a.now_state.select(Some(1));
+    a.move_selected(-1, true);
+    assert_eq!(a.status, "Already at the end of the group");
+    assert_eq!(a.selected_now_track(), Some(1), "nothing moved");
+}
+
+#[test]
+fn stepping_to_the_top_of_a_grouped_list_lands_on_the_first_track() {
+    let mut a = tagged_app("group-top");
+    a.set_grouping(GroupBy::Artist);
+    // Row 0 is the first separator: a plain clamp would land the selection
+    // on it and scrolling would stop there.
+    a.track_state.select(Some(a.view.len() - 1));
+    a.scroll_list(-10_000);
+    assert_eq!(
+        a.track_state.selected(),
+        Some(1),
+        "the first track, not its separator"
+    );
+
+    a.tab = Tab::NowPlaying;
+    a.now_state.select(Some(a.now_view.len() - 1));
+    a.scroll_list(-10_000);
+    assert_eq!(a.now_state.selected(), Some(1));
+}
+
+#[test]
 fn the_header_menu_offers_the_grouping_choices() {
     let dir = fixture("group-menu");
     let mut a = app_in(&dir, 3);
@@ -2352,14 +2429,22 @@ fn add_url_keeps_the_station_name_it_was_given() {
     assert_eq!(a.playlist.len(), 2);
     assert_eq!(a.playlist.tracks[1].display_title(), "other.example");
 
-    // Anything but plain http is refused with a reason, and changes nothing.
+    // https is a first-class stream now: added like http, host as the
+    // default name when none is given.
     command(&mut a, "add-url https://secure.example/x");
+    assert_eq!(a.playlist.len(), 3);
+    assert!(a.playlist.tracks[2].is_stream());
+    assert_eq!(a.playlist.tracks[2].display_title(), "secure.example");
+
+    // A scheme that is not a stream at all is still refused with a reason
+    // that names it, and changes nothing.
+    command(&mut a, "add-url ftp://files.example/x");
     assert!(
-        a.error.as_deref().unwrap().contains("https"),
-        "the refusal must name TLS: {:?}",
+        a.error.as_deref().unwrap().contains("ftp"),
+        "the refusal must name the scheme: {:?}",
         a.error
     );
-    assert_eq!(a.playlist.len(), 2);
+    assert_eq!(a.playlist.len(), 3);
 }
 
 #[test]

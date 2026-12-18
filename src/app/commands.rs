@@ -63,8 +63,9 @@ pub fn parse_command(line: &str, current_filter: &str) -> std::result::Result<Ap
         },
         "add" => {
             let target = arg()?.to_string();
-            // A URL given to :add is a station, not a folder to scan.
-            if target.to_ascii_lowercase().starts_with("http://") {
+            // A URL given to :add is a station, not a folder to scan. The
+            // scheme check lives in is_stream so http and https cannot drift.
+            if crate::stream::is_stream(std::path::Path::new(&target)) {
                 AppCommand::AddUrl(target, None)
             } else {
                 AppCommand::Add(target)

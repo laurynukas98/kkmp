@@ -61,15 +61,16 @@ pub fn embedded_cue(path: &Path) -> Option<CueSheet> {
                 }
                 consumed = info.len();
             }
-            CUESHEET if chart.is_none() => {
+            CUESHEET
+                if chart.is_none()
                 // A real chart is far below this; the bound also keeps a
                 // lying block length from turning into a huge allocation.
-                if len <= 1 << 20 {
-                    let mut buf = vec![0u8; len];
-                    if file.read_exact(&mut buf).is_ok() {
-                        consumed = len;
-                        chart = Some(buf);
-                    }
+                && len <= 1 << 20 =>
+            {
+                let mut buf = vec![0u8; len];
+                if file.read_exact(&mut buf).is_ok() {
+                    consumed = len;
+                    chart = Some(buf);
                 }
             }
             _ => {}

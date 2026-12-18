@@ -113,6 +113,8 @@ impl App {
                 true
             }
             Hit::NowRow(p) => {
+                // A click on a separator lands on its first track instead.
+                let p = snap_row_in(&self.now_view, p, true).unwrap_or(p);
                 self.now_state.select(Some(p));
                 if double {
                     self.play_selected();
@@ -139,7 +141,7 @@ impl App {
     pub fn play_selected(&mut self) {
         let from_now = self.tab == Tab::NowPlaying;
         let sel = if from_now {
-            self.now_state.selected()
+            self.selected_now_track()
         } else {
             self.selected_track()
         };
@@ -581,7 +583,7 @@ impl App {
                 KeyCode::Enter | KeyCode::Char('o') => self.play_selected(),
                 KeyCode::Char('u') => self.move_selected(-1, true),
                 KeyCode::Char('d') => self.move_selected(1, true),
-                KeyCode::Char('x') => match self.now_state.selected() {
+                KeyCode::Char('x') => match self.selected_now_track() {
                     Some(i) => self.remove_track(i, true),
                     None => self.error = Some(NO_TRACK.into()),
                 },
@@ -612,13 +614,14 @@ impl App {
                 self.playlists_state.select(Some(next));
             }
             Tab::NowPlaying => {
-                let len = self.playlist.len();
+                let len = self.now_view.len();
                 if len == 0 {
                     return;
                 }
                 let cur = self.now_state.selected().unwrap_or(0) as i32;
                 let next = (cur + delta).clamp(0, len as i32 - 1) as usize;
-                self.now_state.select(Some(next));
+                self.now_state
+                    .select(Some(step_row(&self.now_view, cur as usize, next, delta)));
             }
             _ => {
                 let len = self.view.len();
@@ -627,13 +630,10 @@ impl App {
                 }
                 let cur = self.track_state.selected().unwrap_or(0) as i32;
                 let next = (cur + delta).clamp(0, len as i32 - 1) as usize;
-                // Separators are drawn but never selected: step over them, or
-                // stay put when there is no track in that direction.
-                let next = match self.snap_to_track(next, delta >= 0) {
-                    Some(r) => r,
-                    None => cur as usize,
-                };
-                self.track_state.select(Some(next));
+                // Separators are drawn but never selected: step over them,
+                // and at a boundary take the first track on the other side.
+                self.track_state
+                    .select(Some(step_row(&self.view, cur as usize, next, delta)));
             }
         }
     }

@@ -3,7 +3,7 @@
 //! column that overflows, a status line that gets cut off, or a track list
 //! that silently shows nothing.
 
-use music_player::app::{App, Mode, Tab};
+use music_player::app::{App, GroupBy, Mode, Tab};
 use music_player::track::Track;
 
 mod helpers;
@@ -745,4 +745,44 @@ fn the_silent_notice_steps_out_of_the_way_while_playing() {
         "playing must not cover the list:\n{}",
         playing.dump()
     );
+}
+
+#[test]
+fn a_grouped_list_keeps_its_first_separator_at_the_top() {
+    let mut a = populated("group-scroll");
+    a.set_grouping(GroupBy::Artist);
+    // Rows: [separator Alpha, First Song, separator Beta, Second Song,
+    // separator Gamma, Third Song]. The selection sits on the first track
+    // while the persisted offset has scrolled past the separator above it:
+    // the offset rule must pull the window back up, or the separator stays
+    // clipped off the top for good (it can never be selected, so nothing
+    // else would ever scroll it back into view).
+    a.track_state.select(Some(1));
+    a.track_offset = 1;
+    let s = render(&mut a, 90, 16);
+    let header_row = s
+        .lines
+        .iter()
+        .position(|l| l.contains("TITLE"))
+        .expect("the column header is drawn");
+    assert!(
+        s.lines[header_row + 1].contains("▍ Alpha"),
+        "the first separator must sit right below the column header, screen was:\n{}",
+        s.dump()
+    );
+}
+
+#[test]
+fn the_now_playing_tab_draws_group_separators() {
+    let mut a = populated("now-group-draw");
+    a.set_grouping(GroupBy::Artist);
+    a.tab = Tab::NowPlaying;
+    let s = render(&mut a, 90, 16);
+    for label in ["▍ Alpha", "▍ Beta", "▍ Gamma"] {
+        assert!(
+            s.contains(label),
+            "missing {label}, screen was:\n{}",
+            s.dump()
+        );
+    }
 }

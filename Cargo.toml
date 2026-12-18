@@ -30,6 +30,18 @@ serde_json = "1"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 rar-reader = "0.1.0"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+# TLS for https:// radio streams. `ring` (not the aws-lc-rs alternative) keeps
+# the build free of a CMake/C toolchain; MSRV 1.71 is below our 1.89 floor, so
+# the locked graph does not move. webpki-roots bundles the Mozilla root set so
+# verification needs no system CA store. See the module doc in stream.rs.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+
+# Test-only: generate a throwaway self-signed certificate for the localhost
+# TLS round-trip in stream.rs. `ring` avoids the aws-lc-rs default, which
+# would drag in a CMake toolchain this project does not carry.
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
 # Direct only to install a silent ALSA library error handler (see audio.rs);
 # rodio already pulls it in on Linux, so the lockfile does not change.

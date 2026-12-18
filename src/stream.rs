@@ -1,16 +1,16 @@
-//! Live internet radio: a minimal HTTP/1.1 reader for plain `http://` streams,
-//! with Icecast (ICY) metadata.
+//! Live internet radio: a minimal HTTP/1.1 reader for `http://` and
+//! `https://` streams, with Icecast (ICY) metadata.
 //!
-//! Deliberately tiny and dependency-free: parse the URL, open a TCP
-//! connection, send a GET with `Icy-MetaData: 1`, follow redirects, hand the
-//! body bytes to the demuxer through [`IcyReader`] - which strips the server's
-//! metadata blocks out of the audio stream and publishes what they say to a
-//! shared slot the UI reads once per frame.
+//! Deliberately small: parse the URL, open a TCP connection (wrapped in TLS
+//! for `https://`), send a GET with `Icy-MetaData: 1`, follow redirects, hand
+//! the body bytes to the demuxer through [`IcyReader`] - which strips the
+//! server's metadata blocks out of the audio stream and publishes what they
+//! say to a shared slot the UI reads once per frame.
 //!
 //! Limits, stated up front:
-//! * **No TLS.** `https://` stations are refused with a clear message rather
-//!   than half-supported: the crate carries no TLS stack, and a silent
-//!   failure there would be worse than an honest refusal.
+//! * **TLS is rustls, against the bundled Mozilla roots.** `https://` stations
+//!   are carried by rustls (ring provider, webpki-roots trust); a certificate
+//!   that does not verify is reported, never downgraded to plain HTTP.
 //! * **No seeking.** A live stream has no position to seek to; the UI refuses
 //!   the gesture instead of pretending.
 //! * Redirects are followed up to five times; chunked transfer encoding is
@@ -22,6 +22,8 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use symphonia::core::io::MediaSource;
 
 /// What the stream says is playing right now.
@@ -36,7 +38,7 @@ pub struct RadioMeta {
 /// Why a stream could not be opened.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StreamError {
-    /// The URL is not a plain http:// address this crate can carry.
+    /// The URL is not an http:// or https:// address this crate can carry.
     BadUrl(String),
     /// The network or the response misbehaved.
     Io(String),
@@ -64,35 +66,55 @@ const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// True when a track path is an internet radio stream rather than a file.
 pub fn is_stream(path: &Path) -> bool {
-    path.to_string_lossy()
-        .to_ascii_lowercase()
-        .starts_with("http://")
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    // "https://" does not start with "http://" (the fifth char differs), so
+    // both schemes have to be named; the scheme decides TLS in parse_url.
+    lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-/// An `http://` address, split the way the reader needs it.
+/// A stream address, split the way the reader needs it. `tls` is true for
+/// `https://`, which sets the default port and decides whether the TCP
+/// connection is wrapped in TLS before the HTTP request goes out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Url {
     pub host: String,
     pub port: u16,
     pub path: String,
+    pub tls: bool,
 }
 
-/// Parse an `http://` URL. Everything else - `https://`, other schemes, a
-/// missing host - comes back as a message fit for the status line.
-pub fn parse_http_url(input: &str) -> Result<Url, String> {
+impl Url {
+    /// The port a scheme implies when the URL does not name one.
+    fn default_port(tls: bool) -> u16 {
+        if tls {
+            443
+        } else {
+            80
+        }
+    }
+
+    /// True when the port is the scheme's default, so the `Host` header may
+    /// omit it (RFC 9110: the default port is implied).
+    fn port_is_default(&self) -> bool {
+        self.port == Self::default_port(self.tls)
+    }
+}
+
+/// Parse an `http://` or `https://` URL. Other schemes and a missing host
+/// come back as a message fit for the status line.
+pub fn parse_url(input: &str) -> Result<Url, String> {
     let (scheme, rest) = input
         .split_once("://")
         .ok_or_else(|| format!("not a URL: {input}"))?;
-    match scheme.to_ascii_lowercase().as_str() {
-        "http" => {}
-        "https" => {
-            return Err(
-                "https:// streams need TLS, which kkmp does not carry: use the plain http:// address of the station"
-                    .to_string(),
-            )
+    let tls = match scheme.to_ascii_lowercase().as_str() {
+        "http" => false,
+        "https" => true,
+        other => {
+            return Err(format!(
+                "only http:// and https:// streams are supported, got {other}://"
+            ))
         }
-        other => return Err(format!("only http:// streams are supported, got {other}://")),
-    }
+    };
     let (hostport, path) = match rest.split_once('/') {
         Some((h, p)) => (h, format!("/{p}")),
         None => (rest, "/".to_string()),
@@ -102,38 +124,42 @@ pub fn parse_http_url(input: &str) -> Result<Url, String> {
     }
     // IPv6 literals carry their own colons: only split on the last one when
     // it sits outside the brackets.
+    let default = Url::default_port(tls);
     let (host, port) = match hostport.rsplit_once(':') {
         Some((h, p)) if !hostport.starts_with('[') || hostport.matches(']').count() == 1 => {
             match p.parse::<u16>() {
                 Ok(port) => (h.to_ascii_lowercase(), port),
-                Err(_) => (hostport.to_ascii_lowercase(), 80),
+                Err(_) => (hostport.to_ascii_lowercase(), default),
             }
         }
-        _ => (hostport.to_ascii_lowercase(), 80),
+        _ => (hostport.to_ascii_lowercase(), default),
     };
     if host.is_empty() {
         return Err(format!("no host in URL: {input}"));
     }
-    Ok(Url { host, port, path })
+    Ok(Url {
+        host,
+        port,
+        path,
+        tls,
+    })
 }
 
-/// Resolve a redirect's `Location` against the URL that produced it.
+/// Resolve a redirect's `Location` against the URL that produced it. An
+/// absolute `http://` or `https://` target is parsed fresh; a relative one
+/// inherits the base's scheme (and so its TLS-ness and port).
 pub fn resolve_location(base: &Url, location: &str) -> Result<Url, String> {
     let location = location.trim();
-    if location.to_ascii_lowercase().starts_with("http://") {
-        return parse_http_url(location);
-    }
-    if location.to_ascii_lowercase().starts_with("https://") {
-        return Err(
-            "https:// streams need TLS, which kkmp does not carry: use the plain http:// address of the station"
-                .to_string(),
-        );
+    let lower = location.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return parse_url(location);
     }
     if let Some(rest) = location.strip_prefix('/') {
         return Ok(Url {
             host: base.host.clone(),
             port: base.port,
             path: format!("/{rest}"),
+            tls: base.tls,
         });
     }
     // A bare relative name replaces the last segment of the current path.
@@ -142,6 +168,7 @@ pub fn resolve_location(base: &Url, location: &str) -> Result<Url, String> {
         host: base.host.clone(),
         port: base.port,
         path: format!("{dir}/{location}"),
+        tls: base.tls,
     })
 }
 
@@ -270,31 +297,42 @@ impl<R: Read> Read for ChunkedReader<R> {
                 self.state = ChunkState::Size;
                 continue;
             }
-            // A new chunk: its size line decides.
-            let line = match read_line(&mut self.inner) {
-                Ok(l) => l,
-                Err(e) => {
+            // Read a chunk's size line only when the current chunk is fully
+            // drained. Mid-chunk - the read below handed back fewer bytes than
+            // the chunk holds, which is exactly what a socket or a TLS record
+            // does - the loop must keep feeding the *current* chunk's bytes,
+            // not mistake them for the next chunk's size line. Reading a size
+            // line here is what made a real chunked station (nginx in front of
+            // Icecast, where TLS returns partial records) die with "bad chunk
+            // size" partway through its first chunk: the audio itself is not
+            // hex, so the decoder threw the stream away after under a second.
+            if self.left == 0 {
+                // A new chunk: its size line decides.
+                let line = match read_line(&mut self.inner) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        self.eof = true;
+                        return if filled > 0 { Ok(filled) } else { Err(e) };
+                    }
+                };
+                if line.is_empty() {
                     self.eof = true;
-                    return if filled > 0 { Ok(filled) } else { Err(e) };
+                    break;
                 }
-            };
-            if line.is_empty() {
-                self.eof = true;
-                break;
+                let hex = {
+                    // Chunk extensions after a ';' are ignored.
+                    let end = line.iter().position(|b| *b == b';').unwrap_or(line.len());
+                    String::from_utf8_lossy(&line[..end]).trim().to_string()
+                };
+                let size = usize::from_str_radix(&hex, 16).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("bad chunk size: {hex}"))
+                })?;
+                if size == 0 {
+                    self.done = true;
+                    break;
+                }
+                self.left = size;
             }
-            let hex = {
-                // Chunk extensions after a ';' are ignored.
-                let end = line.iter().position(|b| *b == b';').unwrap_or(line.len());
-                String::from_utf8_lossy(&line[..end]).trim().to_string()
-            };
-            let size = usize::from_str_radix(&hex, 16).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("bad chunk size: {hex}"))
-            })?;
-            if size == 0 {
-                self.done = true;
-                break;
-            }
-            self.left = size;
             let take = self.left.min(buf.len() - filled);
             let n = self.inner.read(&mut buf[filled..filled + take])?;
             if n == 0 {
@@ -326,12 +364,68 @@ impl<R: Read> ChunkedReader<R> {
     }
 }
 
+/// The byte transport behind an open stream connection: either a bare TCP
+/// socket (`http://`) or that socket wrapped in TLS (`https://`). Both ends
+/// speak the same HTTP/1.1, so everything above this only ever sees one type.
+///
+/// The TLS variant is `StreamOwned`, which drives the rustls connection over
+/// the socket; the socket read timeout (set before the handshake) therefore
+/// still applies to encrypted reads, and a stalled station fails instead of
+/// hanging the worker.
+///
+/// Public only because [`SocketBody`] holds it in a public field; nothing
+/// outside this module constructs or matches on it.
+pub enum BodyStream {
+    Plain(TcpStream),
+    // Boxed: `StreamOwned` carries rustls' record buffers (~1 KB), and an
+    // enum is as wide as its largest variant, so unboxed it would drag every
+    // `Plain` stream along at that size too.
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl Read for BodyStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            BodyStream::Plain(s) => s.read(buf),
+            BodyStream::Tls(s) => match s.read(buf) {
+                // Most internet radio servers never send a TLS close_notify:
+                // a station that ends, restarts, or drops a listener simply
+                // closes the TCP connection. rustls surfaces that as an
+                // "unexpected EOF" error (its docs require applications to
+                // handle it), but for a stream body it is the same event a
+                // plain-HTTP stream reports as Ok(0) - the audio has ended.
+                // Map it to EOF so playback stops cleanly and offers to
+                // reconnect instead of failing as a decode error. A genuine
+                // TLS fault (bad record, decrypt failure) keeps its error.
+                Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(0),
+                other => other,
+            },
+        }
+    }
+}
+
+impl Write for BodyStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            BodyStream::Plain(s) => s.write(buf),
+            BodyStream::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            BodyStream::Plain(s) => s.flush(),
+            BodyStream::Tls(s) => s.flush(),
+        }
+    }
+}
+
 /// The socket side of an open stream: the connection plus whatever body bytes
 /// were already read past the header terminator, optionally chunk-decoded.
 pub enum SocketBody {
     /// Plain body: the connection plus its pre-buffered bytes.
     Plain {
-        stream: Mutex<TcpStream>,
+        stream: Mutex<BodyStream>,
         prebuf: VecDeque<u8>,
     },
     /// Chunked body: the connection lives inside the chunk decoder, which
@@ -341,7 +435,7 @@ pub enum SocketBody {
 
 /// The raw connection plus its pre-buffered bytes, as one `Read`.
 pub struct PrebufReader {
-    stream: Mutex<TcpStream>,
+    stream: Mutex<BodyStream>,
     prebuf: VecDeque<u8>,
 }
 
@@ -514,12 +608,29 @@ impl<R: Read + Send + Sync> MediaSource for IcyReader<R> {
 }
 
 /// Open `url` and return the stream's audio bytes, metadata stripped and
-/// published to `sink`.
+/// published to `sink`. An `https://` station is verified against the bundled
+/// Mozilla roots.
 pub fn open_stream(
     url: &str,
     sink: Arc<Mutex<Option<RadioMeta>>>,
 ) -> Result<IcyReader<SocketBody>, StreamError> {
-    let mut target = parse_http_url(url).map_err(StreamError::BadUrl)?;
+    open_stream_with_roots(url, sink, default_roots())
+}
+
+/// The Mozilla root set the bundled `webpki-roots` carries.
+fn default_roots() -> RootCertStore {
+    RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+}
+
+/// [`open_stream`] with an explicit trust store. Production always passes
+/// [`default_roots`]; the seam exists so a test can verify against a local
+/// certificate without weakening what ships.
+fn open_stream_with_roots(
+    url: &str,
+    sink: Arc<Mutex<Option<RadioMeta>>>,
+    roots: RootCertStore,
+) -> Result<IcyReader<SocketBody>, StreamError> {
+    let mut target = parse_url(url).map_err(StreamError::BadUrl)?;
     let mut redirects = 0;
     loop {
         // Hostname resolution first: connect_timeout wants a resolved address.
@@ -528,27 +639,37 @@ pub fn open_stream(
             .map_err(|e| StreamError::Io(format!("cannot resolve {}: {e}", target.host)))?
             .next()
             .ok_or_else(|| StreamError::Io(format!("no address for {}", target.host)))?;
-        let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+        let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
             .map_err(|e| StreamError::Io(format!("cannot reach {}: {e}", target.host)))?;
-        stream
-            .set_read_timeout(Some(IO_TIMEOUT))
+        tcp.set_read_timeout(Some(IO_TIMEOUT))
             .map_err(|e| StreamError::Io(e.to_string()))?;
-        let _ = stream.set_nodelay(true);
+        let _ = tcp.set_nodelay(true);
+
+        // https:// upgrades the socket to TLS before any HTTP goes out; the
+        // read timeout was set on the socket, so encrypted reads inherit it.
+        let mut stream = if target.tls {
+            upgrade_to_tls(tcp, &target.host, &roots).map_err(|e| StreamError::Io(e.to_string()))?
+        } else {
+            BodyStream::Plain(tcp)
+        };
 
         let request = format!(
             "GET {} HTTP/1.1\r\nHost: {}{}\r\nIcy-MetaData: 1\r\nUser-Agent: kkmp\r\nAccept: */*\r\n\r\n",
             target.path,
             target.host,
-            if target.port == 80 {
+            if target.port_is_default() {
                 String::new()
             } else {
                 format!(":{}", target.port)
             }
         );
-        let mut stream = stream;
         stream
             .write_all(request.as_bytes())
             .map_err(|e| StreamError::Io(e.to_string()))?;
+        // Flush before reading: over TLS the handshake and the request only
+        // leave once the connection is driven, and a server that never sees
+        // the GET would leave the response read waiting for a timeout.
+        stream.flush().map_err(|e| StreamError::Io(e.to_string()))?;
 
         let (status, headers, prebuf) = read_response(&mut stream).map_err(StreamError::Io)?;
         let lower = |name: &str| {
@@ -595,13 +716,54 @@ pub fn open_stream(
     }
 }
 
+/// Build the rustls client config for an `https://` station: the given trust
+/// store, no client auth, and an explicit ring provider so nothing has to be
+/// installed process-wide (which rustls allows only once).
+///
+/// Ring is used even though its `default_provider` is deprecated: the
+/// post-quantum alternative (aws-lc-rs) needs a CMake/C toolchain to build,
+/// which this project does not carry, and a live radio stream has no
+/// "harvest now, decrypt later" exposure that post-quantum would defend
+/// against. Ring's TLS 1.2/1.3 plus certificate verification is what matters
+/// here, and ring does both.
+#[allow(deprecated)]
+fn tls_client_config(roots: RootCertStore) -> Result<ClientConfig, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(config)
+}
+
+/// Wrap a connected socket in TLS for an `https://` station. The hostname is
+/// the SNI server name; a host rustls cannot use as a name comes back as a
+/// clear error rather than a silently unverified connection.
+fn upgrade_to_tls(tcp: TcpStream, host: &str, roots: &RootCertStore) -> io::Result<BodyStream> {
+    let config = tls_client_config(roots.clone()).map_err(io::Error::other)?;
+    let server_name = ServerName::try_from(host.to_string()).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cannot use {host} as a TLS server name: {e}"),
+        )
+    })?;
+    let conn = ClientConnection::new(Arc::new(config), server_name).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("TLS setup failed: {e}"),
+        )
+    })?;
+    Ok(BodyStream::Tls(Box::new(StreamOwned::new(conn, tcp))))
+}
+
 /// Status code, headers (names lowercased), and the body bytes that arrived
 /// with the header terminator.
 type Response = (u16, Vec<(String, String)>, VecDeque<u8>);
 
 /// Read the response status line, headers, and whatever body bytes came with
 /// them.
-fn read_response(stream: &mut TcpStream) -> Result<Response, String> {
+fn read_response(stream: &mut impl Read) -> Result<Response, String> {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
     // Headers are bounded: a server that never ends them is not a server.
@@ -699,44 +861,87 @@ mod tests {
 
     #[test]
     fn url_parsing_covers_the_shapes_stations_use() {
-        let u = parse_http_url("http://radio.example:8000/live.mp3").unwrap();
+        let u = parse_url("http://radio.example:8000/live.mp3").unwrap();
         assert_eq!(u.host, "radio.example");
         assert_eq!(u.port, 8000);
         assert_eq!(u.path, "/live.mp3");
+        assert!(!u.tls);
 
-        let u = parse_http_url("http://radio.example").unwrap();
+        let u = parse_url("http://radio.example").unwrap();
         assert_eq!(u.port, 80);
         assert_eq!(u.path, "/");
+        assert!(!u.tls);
 
-        let u = parse_http_url("HTTP://Radio.Example/X").unwrap();
+        let u = parse_url("HTTP://Radio.Example/X").unwrap();
         assert_eq!(u.host, "radio.example");
         assert_eq!(u.path, "/X");
+
+        // https takes the scheme's default port and sets the TLS flag.
+        let u = parse_url("https://radio.example/live").unwrap();
+        assert_eq!(u.host, "radio.example");
+        assert_eq!(u.port, 443);
+        assert_eq!(u.path, "/live");
+        assert!(u.tls);
+
+        // An explicit port survives on either scheme.
+        let u = parse_url("https://radio.example:8443/live").unwrap();
+        assert_eq!(u.port, 8443);
+        assert!(u.tls);
     }
 
     #[test]
-    fn anything_but_plain_http_is_refused_with_a_reason() {
-        let e = parse_http_url("https://radio.example/live").unwrap_err();
-        assert!(e.contains("https"), "the message must name TLS: {e}");
-        assert!(parse_http_url("ftp://x/y").unwrap_err().contains("ftp"));
-        assert!(parse_http_url("http://").is_err());
-        assert!(parse_http_url("not a url").is_err());
+    fn anything_but_a_stream_scheme_is_refused_with_a_reason() {
+        // Only http and https are streams; another scheme names itself back.
+        assert!(parse_url("ftp://x/y").unwrap_err().contains("ftp"));
+        assert!(parse_url("http://").is_err());
+        assert!(parse_url("not a url").is_err());
+    }
+
+    #[test]
+    fn both_stream_schemes_count_as_streams() {
+        assert!(is_stream(std::path::Path::new("http://a/1")));
+        assert!(is_stream(std::path::Path::new("https://a/1")));
+        assert!(is_stream(std::path::Path::new("HTTPS://Radio.Example/X")));
+        // A folder or a local file is not a stream.
+        assert!(!is_stream(std::path::Path::new("/home/music")));
+        assert!(!is_stream(std::path::Path::new("song.mp3")));
+    }
+
+    #[test]
+    fn the_default_port_is_the_one_the_host_header_may_omit() {
+        // RFC 9110: a default port is implied, so the Host header drops it.
+        assert!(parse_url("http://h/x").unwrap().port_is_default());
+        assert!(parse_url("https://h/x").unwrap().port_is_default());
+        assert!(!parse_url("http://h:8080/x").unwrap().port_is_default());
+        assert!(!parse_url("https://h:8443/x").unwrap().port_is_default());
+        // A non-default port on the "default" number is still explicit: 8080
+        // on https is not the https default, and 443 on http is not http's.
+        assert!(!parse_url("http://h:443/x").unwrap().port_is_default());
+        assert!(!parse_url("https://h:80/x").unwrap().port_is_default());
     }
 
     #[test]
     fn redirects_resolve_against_the_url_that_sent_them() {
-        let base = parse_http_url("http://h/dir/station.mp3").unwrap();
+        let base = parse_url("http://h/dir/station.mp3").unwrap();
         assert_eq!(
             resolve_location(&base, "http://other/x").unwrap(),
-            parse_http_url("http://other/x").unwrap()
+            parse_url("http://other/x").unwrap()
         );
         assert_eq!(resolve_location(&base, "/moved").unwrap().path, "/moved");
         assert_eq!(
             resolve_location(&base, "new.mp3").unwrap().path,
             "/dir/new.mp3"
         );
-        assert!(resolve_location(&base, "https://x")
-            .unwrap_err()
-            .contains("https"));
+        // An absolute https target is parsed fresh, carrying its own scheme.
+        let r = resolve_location(&base, "https://other/x").unwrap();
+        assert!(r.tls);
+        assert_eq!(r.port, 443);
+        // A relative target stays on the base scheme and port.
+        let tls_base = parse_url("https://h:8443/dir/station.mp3").unwrap();
+        let r = resolve_location(&tls_base, "/moved").unwrap();
+        assert!(r.tls);
+        assert_eq!(r.port, 8443);
+        assert_eq!(r.path, "/moved");
     }
 
     #[test]
@@ -809,6 +1014,69 @@ mod tests {
         let mut out = String::new();
         r.read_to_string(&mut out).unwrap();
         assert_eq!(out, "hello world!");
+    }
+
+    /// A socket - or a TLS record - hands back only the bytes the network
+    /// delivered, never the whole slice that was asked for. The chunked
+    /// decoder used to reach for the *next* chunk's size line the moment a
+    /// data read came back short, so the current chunk's remaining audio was
+    /// parsed as a (non-hex) length and a real station died mid-chunk. One
+    /// byte per read is the harshest partial-read pattern; it must still
+    /// decode byte for byte.
+    #[test]
+    fn a_chunked_body_whose_data_reads_come_back_one_byte_at_a_time() {
+        // The second chunk is seeded with CR+LF: a decoder that drifts out of
+        // sync and re-reads a length line mid-chunk might otherwise stumble
+        // onto a plausible-looking - and wrong - size instead of failing loudly.
+        let chunk1 = vec![0xaa_u8; 300];
+        let mut chunk2 = vec![0xbb_u8; 200];
+        chunk2[100] = b'\r';
+        chunk2[101] = b'\n';
+
+        let mut payload = Vec::new();
+        for chunk in [&chunk1, &chunk2] {
+            payload.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            payload.extend_from_slice(chunk);
+            payload.extend_from_slice(b"\r\n");
+        }
+        payload.extend_from_slice(b"0\r\n\r\n");
+
+        struct Dribble {
+            data: Vec<u8>,
+            pos: usize,
+        }
+        impl Read for Dribble {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                // Hand out at most one byte per call, whatever is asked.
+                let take = buf.len().min(1).min(self.data.len() - self.pos);
+                if take == 0 {
+                    return Ok(0);
+                }
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+
+        let mut r = ChunkedReader::new(Dribble {
+            data: payload,
+            pos: 0,
+        });
+        let mut out = Vec::new();
+        let mut buf = [0u8; 7]; // an awkward size that straddles chunk boundaries
+        loop {
+            let n = r
+                .read(&mut buf)
+                .expect("short reads must not desync the chunked decoder");
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+
+        let mut expected = chunk1;
+        expected.extend_from_slice(&chunk2);
+        assert_eq!(out, expected, "the payload must decode byte for byte");
     }
 
     #[test]
@@ -1027,12 +1295,154 @@ mod tests {
     }
 
     #[test]
-    fn https_is_refused_before_any_socket_is_touched() {
+    fn https_reaches_the_connection_stage_instead_of_being_refused() {
+        // .example is a reserved TLD that never resolves, so this fails at
+        // name resolution deterministically - which is the point: https used
+        // to be refused at parse time (BadUrl), and now it gets past the
+        // parser and reaches the socket stage (Io).
         let err = match open_stream("https://radio.example/live", sink()) {
-            Ok(_) => panic!("https must be refused before any socket is touched"),
+            Ok(_) => panic!("radio.example never resolves; the connect must fail"),
             Err(e) => e,
         };
-        assert!(matches!(err, StreamError::BadUrl(_)), "{err:?}");
-        assert!(err.to_string().contains("https"));
+        assert!(
+            matches!(err, StreamError::Io(_)),
+            "https must reach the connection stage, not be refused at parse: {err:?}"
+        );
+    }
+
+    /// True when `cmd` runs at all, so a test can step aside instead of
+    /// failing on a machine that lacks it.
+    fn command_exists(cmd: &str) -> bool {
+        std::process::Command::new(cmd)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// The whole https path end to end: a local TLS server serves a canned
+    /// response and [`open_stream_with_roots`] carries it through the real
+    /// rustls client - config, handshake, [`BodyStream`], header parsing and
+    /// the metadata stripper alike. It also pins the drop behaviour: the
+    /// server hangs up with a bare TCP close and no TLS `close_notify` (what
+    /// real stations and their load balancers do), which has to read as a
+    /// clean end of stream rather than an error. Hermetic (localhost, no
+    /// network) but it needs python3 for the server side, so it steps aside
+    /// without one.
+    #[test]
+    fn an_https_stream_is_carried_end_to_end_over_tls() {
+        if !command_exists("python3") {
+            eprintln!("skipping the https round-trip: python3 not found");
+            return;
+        }
+        use std::io::BufRead;
+
+        // A throwaway certificate for "localhost", trusted by nothing but
+        // this test's root store.
+        let san = vec!["localhost".to_string()];
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(san).expect("generate a test certificate");
+        let dir = std::env::temp_dir().join(format!("kkmp_tls_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, signing_key.serialize_pem()).unwrap();
+
+        // The server binds an ephemeral port, prints it, serves exactly one
+        // request, and exits. A raw string keeps python's own escapes intact.
+        let script = r#"
+import socket, ssl, sys
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(sys.argv[1], sys.argv[2])
+srv = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+try:
+    srv.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+except OSError:
+    pass
+srv.bind(('::', 0))
+srv.listen(1)
+print(srv.getsockname()[1], flush=True)
+conn, _ = srv.accept()
+tls = ctx.wrap_socket(conn, server_side=True)
+head = b''
+while b'\r\n\r\n' not in head:
+    chunk = tls.recv(1)
+    if not chunk:
+        break
+    head += chunk
+tls.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n' + b'\xaa' * 4096)
+tls.close()
+srv.close()
+"#;
+        let mut child = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(&cert_path)
+            .arg(&key_path)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the python TLS server");
+
+        // Read the bound port so the test never fights over a fixed one. If
+        // the server could not start at all (no IPv6 to bind, say), step aside
+        // rather than fail: that is an environment limit, not a bug in kkmp.
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut port = String::new();
+        let got = stdout.read_line(&mut port).unwrap_or(0);
+        let port = match got {
+            0 => None,
+            _ => port.trim().parse::<u16>().ok(),
+        };
+        let Some(port) = port else {
+            eprintln!("skipping the https round-trip: the python server printed no port");
+            let _ = child.wait();
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        };
+
+        // Trust the throwaway certificate, then open the stream for real.
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let mut reader =
+            open_stream_with_roots(&format!("https://localhost:{port}/live"), sink(), roots)
+                .expect("the https stream opens");
+
+        let mut buf = [0u8; 64];
+        let n = reader.read(&mut buf).expect("read audio over TLS");
+        assert!(n > 0, "the stream delivered bytes");
+        assert!(
+            buf[..n].iter().all(|&b| b == 0xaa),
+            "the bytes are the server's payload, not noise"
+        );
+
+        // Drain the rest of the payload, then require the server's hang-up -
+        // a bare TCP close with no TLS `close_notify`, exactly what a station
+        // or its load balancer does to a listener - to read as a clean EOF.
+        // [`BodyStream::read`] maps rustls' "unexpected EOF" to Ok(0); without
+        // that mapping this read surfaces an io error and playback fails as a
+        // decode error instead of stopping gracefully and offering reconnect.
+        let mut total = n;
+        let mut chunk = [0u8; 4096];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let read = reader
+                .read(&mut chunk)
+                .expect("a dropped TLS stream must end cleanly, not with an io error");
+            if read == 0 {
+                break;
+            }
+            total += read;
+            assert!(
+                std::time::Instant::now() < deadline,
+                "draining the dropped stream hung"
+            );
+        }
+        assert_eq!(total, 4096, "the whole payload arrives before the EOF");
+
+        let _ = child.wait();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

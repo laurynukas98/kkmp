@@ -107,7 +107,7 @@ pub fn to_tracks(entries: &[M3uEntry], base: Option<&Path>) -> Vec<crate::track:
 
 /// The host part of a stream URL, for naming a station the list left bare.
 fn host_of(url: &str) -> Option<String> {
-    crate::stream::parse_http_url(url).ok().map(|p| p.host)
+    crate::stream::parse_url(url).ok().map(|p| p.host)
 }
 
 #[cfg(test)]

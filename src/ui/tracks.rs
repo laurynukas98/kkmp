@@ -78,7 +78,16 @@ pub(crate) fn draw_tracks(f: &mut Frame, app: &mut App, area: Rect, hits: &mut H
     let table = track_table(rows, title, backdrop, &app.cols);
 
     // Same offset-for-life rule as the other two lists: see draw_playlists.
-    let mut st = ratatui::widgets::TableState::default().with_offset(app.track_offset);
+    // The persisted offset is only the starting point - `table_offset`
+    // moves it as far as the selection needs, keeping any group separator
+    // above the selection in view.
+    let offset = table_offset(
+        &app.view,
+        app.track_state.selected(),
+        app.track_offset,
+        table_data_rows(area.height),
+    );
+    let mut st = ratatui::widgets::TableState::default().with_offset(offset);
     st.select(app.track_state.selected());
     f.render_stateful_widget(table, area, &mut st);
     if let Some(i) = st.selected() {
@@ -87,6 +96,51 @@ pub(crate) fn draw_tracks(f: &mut Frame, app: &mut App, area: Rect, hits: &mut H
     app.track_offset = st.offset();
     push_list_rows(area, st.offset(), app.view.len(), hits, HitRow::Track);
     push_header_hit(area, hits);
+}
+
+/// How many data rows fit under a table's column header: the bordered box's
+/// inner height minus the header row. Every row is one line tall.
+fn table_data_rows(area_height: u16) -> usize {
+    area_height.saturating_sub(3) as usize
+}
+
+/// The offset a track table should be drawn at: the persisted offset moved
+/// only as far as the selection needs - ratatui's own "scroll into view"
+/// rule - plus one addition of our own. When the row above the selected
+/// track is a group separator, that separator must stay visible too:
+/// ratatui stops scrolling as soon as the selection itself is visible, so
+/// without this the separator above a group's first track - and the list's
+/// very first separator, which can never be selected - stays clipped off
+/// the top for good. Pulling the window up never hides the selection; it
+/// only makes room for one more row above it (unless the window is a single
+/// row, where the selection wins).
+pub(crate) fn table_offset(
+    view: &[ViewRow],
+    selected: Option<usize>,
+    offset: usize,
+    visible_rows: usize,
+) -> usize {
+    let Some(sel) = selected.filter(|s| *s < view.len()) else {
+        return offset;
+    };
+    if visible_rows == 0 {
+        return offset;
+    }
+    // ratatui clamps the offset into the list; mirror that so a persisted
+    // value cannot drift past the end.
+    let mut off = offset.min(view.len() - 1);
+    // Scroll down, then up, until the selected row is inside the window.
+    if sel >= off + visible_rows {
+        off = sel + 1 - visible_rows;
+    }
+    if sel < off {
+        off = sel;
+    }
+    // Keep the separator above the selection in view when there is room.
+    if sel > 0 && matches!(view[sel - 1], ViewRow::Header(_)) && off > sel - 1 {
+        off = (sel - 1).max(sel.saturating_sub(visible_rows - 1));
+    }
+    off
 }
 
 /// How much of the cover's brightness survives as the list background.
@@ -241,13 +295,12 @@ pub(crate) fn draw_now_list(f: &mut Frame, app: &mut App, area: Rect, hits: &mut
         backdrop = paint_track_background(f, app, area);
     }
 
-    let idxs: Vec<usize> = (0..app.playlist.len()).collect();
-    // The Now Playing list is the live queue: always flat, never grouped.
-    let view: Vec<ViewRow> = idxs.iter().map(|&i| ViewRow::Track(i)).collect();
+    // The Now Playing list is the live queue: grouped by the same choice as
+    // the Tracks tab (`group_by`), flat while grouping is off.
     let rows = track_rows(
         app,
         &app.playlist,
-        &view,
+        &app.now_view,
         RowCtx {
             sel: app.now_state.selected(),
             playing: app.audio.playing_index(),
@@ -262,14 +315,20 @@ pub(crate) fn draw_now_list(f: &mut Frame, app: &mut App, area: Rect, hits: &mut
     let table = track_table(rows, title, backdrop, &app.cols);
 
     // Same offset-for-life rule as the other two lists: see draw_playlists.
-    let mut st = ratatui::widgets::TableState::default().with_offset(app.now_offset);
+    let offset = table_offset(
+        &app.now_view,
+        app.now_state.selected(),
+        app.now_offset,
+        table_data_rows(area.height),
+    );
+    let mut st = ratatui::widgets::TableState::default().with_offset(offset);
     st.select(app.now_state.selected());
     f.render_stateful_widget(table, area, &mut st);
     if let Some(i) = st.selected() {
         app.now_state.select(Some(i));
     }
     app.now_offset = st.offset();
-    push_list_rows(area, st.offset(), app.playlist.len(), hits, HitRow::Now);
+    push_list_rows(area, st.offset(), app.now_view.len(), hits, HitRow::Now);
     push_header_hit(area, hits);
 }
 

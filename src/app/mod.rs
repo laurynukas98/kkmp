@@ -164,8 +164,9 @@ impl Default for Cols {
     }
 }
 
-/// What the Tracks tab groups its rows by. Saved in the session like the
-/// column choices, so the view survives a restart.
+/// What the track lists group their rows by - the Tracks tab and Now
+/// Playing alike. Saved in the session like the column choices, so the view
+/// survives a restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum GroupBy {
     #[default]
@@ -199,10 +200,10 @@ impl GroupBy {
     }
 }
 
-/// One row of the Tracks tab's *display* list: either a track (its index in
-/// the visible playlist) or a separator header between groups. Selection,
-/// clicks and scroll offsets all index this list; `App::rows` stays the
-/// filtered track-index list underneath.
+/// One row of a track list's *display* list (Tracks or Now Playing): either
+/// a track (its index in the playlist behind it) or a separator header
+/// between groups. Selection, clicks and scroll offsets all index this list;
+/// `App::rows` stays the filtered track-index list underneath.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewRow {
     Track(usize),
@@ -309,8 +310,8 @@ pub struct App {
     /// promotes it to the live playback context. `None` in the common case,
     /// where Tracks simply shows (and edits) the playlist that is playing.
     pub browse: Option<Playlist>,
-    /// Selection of the Now Playing tab: a row into the *live* playlist
-    /// (unfiltered), independent of what the Tracks tab has selected.
+    /// Selection of the Now Playing tab: a row of `now_view`, independent
+    /// of what the Tracks tab has selected.
     pub now_state: ListState,
     pub filter: String,
     /// Visible playlist indices for the current filter (row -> playlist index).
@@ -318,6 +319,9 @@ pub struct App {
     /// The Tracks tab as drawn: `rows` in display order, with a separator
     /// header before each group when `group_by` is not Off.
     pub view: Vec<ViewRow>,
+    /// The Now Playing tab as drawn: the whole live playlist in display
+    /// order - never filtered, grouped by the same `group_by` choice.
+    pub now_view: Vec<ViewRow>,
     pub group_by: GroupBy,
 
     pub repeat: RepeatMode,
@@ -408,6 +412,7 @@ impl App {
             filter: String::new(),
             rows: Vec::new(),
             view: Vec::new(),
+            now_view: Vec::new(),
             group_by: GroupBy::default(),
             repeat: RepeatMode::Off,
             volume: 1.0,
@@ -652,8 +657,23 @@ impl App {
             .and_then(|r| r.track())
     }
 
+    /// The track the Now Playing selection names, through `now_view`.
+    pub fn selected_now_track(&self) -> Option<usize> {
+        self.now_state
+            .selected()
+            .and_then(|row| self.now_view.get(row))
+            .and_then(|r| r.track())
+    }
+
     pub fn row_of(&self, track_index: usize) -> Option<usize> {
         self.view
+            .iter()
+            .position(|r| r.track() == Some(track_index))
+    }
+
+    /// The `now_view` row a track sits at, if the list shows it.
+    pub fn now_row_of(&self, track_index: usize) -> Option<usize> {
+        self.now_view
             .iter()
             .position(|r| r.track() == Some(track_index))
     }
@@ -662,14 +682,7 @@ impl App {
     /// separators are drawn but never selected. None when there is no track
     /// row in that direction (e.g. stepping up past the first group header).
     pub fn snap_to_track(&self, row: usize, forward: bool) -> Option<usize> {
-        if self.view.get(row).map(|r| r.track().is_some()) == Some(true) {
-            return Some(row);
-        }
-        if forward {
-            (row..self.view.len()).find(|r| self.view[*r].track().is_some())
-        } else {
-            (0..=row).rev().find(|r| self.view[*r].track().is_some())
-        }
+        snap_row_in(&self.view, row, forward)
     }
 
     pub fn total_duration(&self) -> Duration {
@@ -709,6 +722,7 @@ impl App {
                 .collect()
         };
         self.rebuild_view();
+        self.rebuild_now_view();
         let sel = self.track_state.selected().unwrap_or(0);
         if self.view.is_empty() {
             self.track_state.select(None);
@@ -719,6 +733,18 @@ impl App {
             row = self.snap_to_track(row, true).unwrap_or(row);
             self.track_state.select(Some(row));
         }
+        // The Now Playing selection names a row of `now_view` too, which a
+        // grouping change or a smaller playlist can have moved. Only an
+        // existing selection is clamped - an untouched one stays untouched.
+        if let Some(sel) = self.now_state.selected() {
+            if self.now_view.is_empty() {
+                self.now_state.select(None);
+            } else {
+                let mut row = sel.min(self.now_view.len() - 1);
+                row = snap_row_in(&self.now_view, row, true).unwrap_or(row);
+                self.now_state.select(Some(row));
+            }
+        }
     }
 
     /// Rebuild the display list from `rows`: in display order, with a
@@ -728,6 +754,25 @@ impl App {
     pub fn rebuild_view(&mut self) {
         let tracks = &self.visible().tracks;
         let mut order: Vec<usize> = self.rows.clone();
+        self.sort_by_group(tracks, &mut order);
+        let view = self.grouped_rows(tracks, &order);
+        self.view = view;
+    }
+
+    /// Rebuild the Now Playing display list: the same grouping rules as the
+    /// Tracks tab over the whole live playlist. Never filtered - Now Playing
+    /// shows the queue that is playing, whatever the Tracks tab browses.
+    pub fn rebuild_now_view(&mut self) {
+        let tracks = &self.playlist.tracks;
+        let mut order: Vec<usize> = (0..tracks.len()).collect();
+        self.sort_by_group(tracks, &mut order);
+        let view = self.grouped_rows(tracks, &order);
+        self.now_view = view;
+    }
+
+    /// Stable-sort track indices by their grouping key; a no-op while
+    /// grouping is off.
+    fn sort_by_group(&self, tracks: &[Track], order: &mut [usize]) {
         if self.group_by != GroupBy::Off {
             order.sort_by(|a, b| {
                 self.group_key(&tracks[*a])
@@ -735,19 +780,25 @@ impl App {
                     .cmp(&self.group_key(&tracks[*b]).to_lowercase())
             });
         }
+    }
+
+    /// The display rows for `order` (track indices in display order): a
+    /// separator before each group when grouping is on, plain track rows
+    /// otherwise.
+    fn grouped_rows(&self, tracks: &[Track], order: &[usize]) -> Vec<ViewRow> {
         let mut view = Vec::with_capacity(order.len());
         let mut last: Option<String> = None;
         for i in order {
             if self.group_by != GroupBy::Off {
-                let key = self.group_key(&tracks[i]);
+                let key = self.group_key(&tracks[*i]);
                 if last.as_deref() != Some(key.as_str()) {
                     view.push(ViewRow::Header(key.clone()));
                     last = Some(key);
                 }
             }
-            view.push(ViewRow::Track(i));
+            view.push(ViewRow::Track(*i));
         }
-        self.view = view;
+        view
     }
 
     /// The grouping key of one track: the value the separator shows.
@@ -772,7 +823,9 @@ impl App {
     /// live playlist, its selection too) to the track that is playing.
     pub fn sync_selection_to_now_playing(&mut self) {
         if let Some(cur) = self.current_index() {
-            self.now_state.select(Some(cur));
+            if let Some(row) = self.now_row_of(cur) {
+                self.now_state.select(Some(row));
+            }
             if self.browse.is_none() {
                 if let Some(row) = self.row_of(cur) {
                     self.track_state.select(Some(row));
@@ -780,6 +833,31 @@ impl App {
             }
         }
     }
+}
+
+/// `App::snap_to_track` over any display list: the nearest row that names a
+/// track in `forward`'s direction from `row`.
+fn snap_row_in(view: &[ViewRow], row: usize, forward: bool) -> Option<usize> {
+    if view.get(row).map(|r| r.track().is_some()) == Some(true) {
+        return Some(row);
+    }
+    if forward {
+        (row..view.len()).find(|r| view[*r].track().is_some())
+    } else {
+        (0..=row).rev().find(|r| view[*r].track().is_some())
+    }
+}
+
+/// One keypress / wheel notch of list scrolling: step from `cur` to the
+/// clamped `next`, then over any separators - they are drawn but never
+/// selected. At a boundary the clamp can land on a separator with no track
+/// behind it in that direction (row 0 of a grouped list is one); the first
+/// track on the other side of it is then the nearest one.
+fn step_row(view: &[ViewRow], cur: usize, next: usize, delta: i32) -> usize {
+    let forward = delta >= 0;
+    snap_row_in(view, next, forward)
+        .or_else(|| snap_row_in(view, next, !forward))
+        .unwrap_or(cur)
 }
 
 /// Puts the terminal back the way it was, however `run_tui` ends.

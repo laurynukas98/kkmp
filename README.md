@@ -154,7 +154,8 @@ so several columns can be set in one go: `FORMAT` (mp3 / flac / ogg / …),
 `YEAR`, `ALBUM` next to the classic four. The same menu also chooses how the
 list is grouped — `Group: off / artist / album / year` puts a separator line
 before each section, sorted and stable inside it — and `:group artist`
-does the same from the command line. Both choices are stored in the session
+does the same from the command line. Grouping shapes **both** track tables:
+the Tracks tab and Now Playing alike. Both choices are stored in the session
 file, so they survive a restart; sessions written by older kkmp fall back to
 the default four columns and no grouping.
 
@@ -168,8 +169,10 @@ entries: the name you give them is theirs for good. What the stream says is
 playing — its Icecast/Shoutcast metadata — shows up in **Now Playing** next
 to a `● LIVE` badge, and never in the list.
 
-Plain `http://` only: kkmp carries no TLS stack, so an `https://` station is
-refused with a message rather than half-supported. A live stream cannot be
+Both `http://` and `https://` work: kkmp carries its own TLS stack (rustls)
+and checks certificates against the bundled Mozilla roots, so an `https://`
+station is carried in full - and one whose certificate does not verify is
+reported, never silently downgraded to plain HTTP. A live stream cannot be
 seeked, and the app says so instead of pretending. A station that stops
 sending audio stops playback and names itself in the status line - press play
 to reconnect; it never silently skips to the next track.
@@ -180,7 +183,7 @@ Press `:` to open the command line (`:help` lists everything). The common ones:
 
 ```
 :add FOLDER          scan a folder and add its audio files
-:add-url URL [NAME]  add an internet radio station (plain http:// only)
+:add-url URL [NAME]  add an internet radio station (http:// or https://)
 :add-file LIST.m3u   add stations (and files) from an M3U list
 :save / :save-as N   write the playlist (optionally under a new name)
 :new N / :open N     create / load a playlist
@@ -207,10 +210,12 @@ CI) it stays off and nothing changes.
 - **Tracks** — the playlist you're working on: filter, reorder, remove, add.
   `enter` plays a track and adopts that playlist for playback.
 - **Now Playing** — always the playlist that is actually playing, no matter
-  what the Tracks tab is showing.
+  what the Tracks tab is showing. Grouped by the same choice as the Tracks
+  tab (flat while grouping is off).
 
-Both track tables share the column set from the header menu, and the flexible
-columns (title, artist, album) widen to fill the space when one is hidden.
+Both track tables share the column set and the grouping from the header menu,
+and the flexible columns (title, artist, album) widen to fill the space when
+one is hidden.
 
 Playlists live in the platform config folder — `~/.config/kkmp/playlists/*.json`
 on Linux/macOS, `%APPDATA%\kkmp\playlists` on Windows — plain, editable JSON.

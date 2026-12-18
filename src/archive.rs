@@ -102,9 +102,13 @@ fn nestable(name: &str) -> bool {
 /// `None` means it is too large to look into.
 fn nested_bytes(outer: &Path, entry: &str, cap: u64) -> io::Result<Option<Vec<u8>>> {
     let mut src = open_entry(outer, entry)?;
-    // Read cap + 1 bytes: a cap+1'th byte means "too large".
+    // Read cap + 1 bytes: a cap+1'th byte means "too large". The add is
+    // saturating so an "unbounded" cap stays unbounded: wrapping u64::MAX
+    // over to zero would read nothing and hand back empty bytes instead.
     let mut buf = Vec::new();
-    src.by_ref().take(cap + 1).read_to_end(&mut buf)?;
+    src.by_ref()
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut buf)?;
     if buf.len() as u64 > cap {
         return Ok(None);
     }
@@ -749,10 +753,18 @@ mod tests {
         let path = make_nested_zip(&dir);
         // The nested zip is far bigger than four bytes: it stays closed.
         assert!(nested_bytes(&path, "inner.zip", 4).unwrap().is_none());
-        // A cap above its size opens it.
-        assert!(nested_bytes(&path, "inner.zip", u64::MAX)
+        // A cap above its size opens it - and an "unbounded" cap must mean
+        // the whole content: a wrapped cap + 1 would read nothing and hand
+        // back Some(empty), which is_some() alone would not catch.
+        let bytes = nested_bytes(&path, "inner.zip", u64::MAX)
             .unwrap()
-            .is_some());
+            .expect("a cap above the size opens the archive");
+        let inner = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(
+            inner.len(),
+            3,
+            "the inner zip's own entries come back whole"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
