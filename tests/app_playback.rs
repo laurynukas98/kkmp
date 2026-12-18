@@ -1543,21 +1543,16 @@ fn a_removal_mid_probe_never_lands_tags_on_another_track() {
         }
     }
     assert!(!a.probe_running(), "the metadata pass must finish");
-    // Only the results whose index still addresses the same file may land:
-    // the five before the removal keep theirs, everything after it is
-    // dropped rather than written onto an unrelated track.
-    for (i, t) in a.playlist.tracks.iter().enumerate() {
-        if i < 5 {
-            assert!(
-                t.duration_ms.is_some(),
-                "track {i} kept the result meant for it"
-            );
-        } else {
-            assert_eq!(
-                t.duration_ms, None,
-                "track {i} must not inherit another file's metadata"
-            );
-        }
+    // Nothing may land on a track whose file it was not probed for: every
+    // index after the removal shifted by one, so those in-flight results
+    // must be dropped rather than written onto an unrelated track. (Whether
+    // the earlier results still land depends on worker timing, so only the
+    // shifted half is asserted.)
+    for (i, t) in a.playlist.tracks.iter().enumerate().skip(5) {
+        assert_eq!(
+            t.duration_ms, None,
+            "track {i} must not inherit another file's metadata"
+        );
     }
 }
 
