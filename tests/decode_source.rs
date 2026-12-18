@@ -107,8 +107,11 @@ fn a_non_audio_file_fails_with_an_error_not_a_panic() {
 fn a_missing_file_is_an_io_error() {
     let err = FileSource::open(std::path::Path::new("/nonexistent/track.flac"))
         .expect_err("missing file must not open");
-    assert_eq!(
-        err,
-        DecodeError::Io("No such file or directory (os error 2)".to_string())
-    );
+    // The errno text is platform-specific: ENOENT (2) on unix, and Windows
+    // answers a rooted-but-unknown path with ERROR_PATH_NOT_FOUND (3).
+    #[cfg(unix)]
+    let want = "No such file or directory (os error 2)";
+    #[cfg(windows)]
+    let want = "The system cannot find the path specified. (os error 3)";
+    assert_eq!(err, DecodeError::Io(want.to_string()));
 }
