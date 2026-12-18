@@ -135,8 +135,9 @@ pub fn parse_command(line: &str, current_filter: &str) -> std::result::Result<Ap
                 .trim_end_matches('%')
                 .parse::<f32>()
                 .map_err(|_| format!("not a number: {rest}"))?;
-            let v = if v <= 1.0 && !rest.contains('.') {
-                // ":vol 1" reads as 1% for most people; ":vol 0.1" is 10%.
+            let v = if v <= 1.0 {
+                // 0..1 reads as a fraction of full volume (":vol 0.5" is
+                // half); 1..100 reads as a percentage (":vol 40" is 40%).
                 v * 100.0
             } else {
                 v
@@ -286,6 +287,11 @@ mod command_tests {
     fn volume_bounds_are_validated() {
         assert_eq!(cmd(":vol 40"), Ok(AppCommand::Volume(0.4)));
         assert_eq!(cmd(":vol 40%"), Ok(AppCommand::Volume(0.4)));
+        // 0..1 reads as a fraction of full volume, 1..100 as a percentage.
+        assert_eq!(cmd(":vol 0.5"), Ok(AppCommand::Volume(0.5)));
+        assert_eq!(cmd(":vol 0.1"), Ok(AppCommand::Volume(0.1)));
+        assert_eq!(cmd(":vol 1"), Ok(AppCommand::Volume(1.0)));
+        assert_eq!(cmd(":vol 1.0"), Ok(AppCommand::Volume(1.0)));
         assert!(cmd(":vol 400").is_err());
         assert!(cmd(":vol loud").is_err());
         assert!(
