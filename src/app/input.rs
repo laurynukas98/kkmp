@@ -477,8 +477,12 @@ impl App {
             Tab::Playlists => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => self.scroll_list(-1),
                 KeyCode::Down | KeyCode::Char('j') => self.scroll_list(1),
+                KeyCode::PageUp => self.scroll_list(-10),
+                KeyCode::PageDown => self.scroll_list(10),
                 KeyCode::Home => self.scroll_list(-10_000),
                 KeyCode::End => self.scroll_list(10_000),
+                KeyCode::Char('g') => self.scroll_list(-10_000),
+                KeyCode::Char('G') => self.scroll_list(10_000),
                 KeyCode::Enter | KeyCode::Char('o') | KeyCode::Char('l') => {
                     self.open_selected_playlist()
                 }

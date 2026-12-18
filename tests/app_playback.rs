@@ -2073,6 +2073,38 @@ fn restart_when_nothing_is_playing_says_so() {
 }
 
 #[test]
+fn the_playlists_tab_has_the_same_jump_keys_as_the_other_lists() {
+    let mut a = two_playlists("jump-keys");
+    for i in 0..12 {
+        save_other(&mut a, &format!("extra-{i}"), 1);
+    }
+    a.tab = Tab::Playlists;
+    assert_eq!(a.playlist_names.len(), 14);
+
+    a.playlists_state.select(Some(0));
+    a.on_key(key(KeyCode::Char('G')));
+    assert_eq!(
+        a.playlists_state.selected(),
+        Some(13),
+        "G jumps to the last"
+    );
+    a.on_key(key(KeyCode::Char('g')));
+    assert_eq!(
+        a.playlists_state.selected(),
+        Some(0),
+        "g jumps to the first"
+    );
+    a.on_key(key(KeyCode::PageDown));
+    assert_eq!(
+        a.playlists_state.selected(),
+        Some(10),
+        "PageDown steps a screen"
+    );
+    a.on_key(key(KeyCode::PageUp));
+    assert_eq!(a.playlists_state.selected(), Some(0));
+}
+
+#[test]
 fn the_help_overlay_scrolls_instead_of_cutting_off() {
     let mut a = loaded("help-scroll");
     a.on_key(key(KeyCode::Char('?')));
