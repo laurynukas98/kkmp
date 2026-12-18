@@ -197,13 +197,17 @@ mod tests {
         assert_eq!(Store::default_dir(), dir.join("playlists"));
         std::env::remove_var("KKMP_HOME");
 
+        // Windows consults USERPROFILE after %APPDATA% as well, so "no home
+        // at all" means removing both; leaving one behind would make the
+        // last-resort branch unreachable on a runner that has it set.
         #[cfg(windows)]
-        let var = "APPDATA";
+        let vars = ["APPDATA", "USERPROFILE"];
         #[cfg(not(windows))]
-        let var = "HOME";
-        let saved = std::env::var(var).ok();
+        let vars = ["HOME"];
+        let saved: Vec<(&str, Option<String>)> =
+            vars.iter().map(|v| (*v, std::env::var(v).ok())).collect();
         let saved_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        std::env::set_var(var, &dir);
+        std::env::set_var(vars[0], &dir);
         std::env::remove_var("XDG_CONFIG_HOME");
         #[cfg(windows)]
         let want = dir.join("kkmp").join("playlists");
@@ -212,15 +216,19 @@ mod tests {
         assert_eq!(Store::default_dir(), want);
 
         // No home at all: the last-resort relative folder, not a panic.
-        std::env::remove_var(var);
+        for v in vars {
+            std::env::remove_var(v);
+        }
         assert_eq!(
             Store::default_dir(),
             PathBuf::from(".kkmp").join("playlists")
         );
 
-        match saved {
-            Some(v) => std::env::set_var(var, v),
-            None => std::env::remove_var(var),
+        for (var, val) in saved {
+            match val {
+                Some(value) => std::env::set_var(var, value),
+                None => std::env::remove_var(var),
+            }
         }
         match saved_xdg {
             Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
