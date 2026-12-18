@@ -40,3 +40,19 @@ jobs:
       # if the screen contents are wrong, not just if the process crashes.
       - name: Real TUI in a real pty
         run: ./scripts/check.sh --pty-only
+
+  # Cargo.toml declares rust-version 1.89; the stable job above would not
+  # notice a dependency raising its floor. This one does.
+  msrv:
+    name: MSRV 1.89
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.89
+
+      - name: System dependencies
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+
+      - name: cargo check
+        run: cargo check --all-targets --locked
