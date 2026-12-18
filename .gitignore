@@ -16,3 +16,4 @@ target/
 # .cargo/config.toml would add a -L search dir for libasound on hosts lacking
 # alsa-lib-devel. Delete it once alsa-lib-devel is installed.
 .cargo/config.toml
+__pycache__/
