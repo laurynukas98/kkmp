@@ -11,6 +11,7 @@ import os
 import select
 import pty
 import re
+import shutil
 import signal
 import struct
 import sys
@@ -130,6 +131,9 @@ def main():
     binary = os.environ.get("KKMP_BIN", "./target/debug/kkmp")
     folder = os.path.expanduser(os.environ.get("KKMP_FOLDER", "~/Music/kkmp-test"))
     config = os.environ.get("KKMP_CFG", "/tmp/kkmp-pty-cfg")
+    # The checks below assert a fresh startup scan; a leftover config dir would
+    # restore the previous run's session instead. Every run starts empty.
+    shutil.rmtree(config, ignore_errors=True)
 
     pid, fd = pty.fork()
     if pid == 0:

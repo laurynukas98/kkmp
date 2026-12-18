@@ -61,9 +61,13 @@ if [ "$WITH_PTY" = 1 ]; then
   cargo build --release
   demo="${KKMP_DEMO:-$HOME/Music/Demo}"
   [ -d "$demo" ] || ./scripts/make-demo-library.sh "$demo"
+  # A leftover config dir restores the previous run's session, but frame 1 of
+  # the driver asserts a fresh startup scan: every run starts empty.
+  KKMP_CFG="${KKMP_CFG:-/tmp/kkmp-pty-check}"
+  rm -rf "$KKMP_CFG"
   KKMP_BIN="$PWD/target/release/kkmp" \
   KKMP_FOLDER="$demo" \
-  KKMP_CFG="${KKMP_CFG:-/tmp/kkmp-pty-check}" \
+  KKMP_CFG="$KKMP_CFG" \
     python3 -u examples/ptydrive.py
 fi
 
