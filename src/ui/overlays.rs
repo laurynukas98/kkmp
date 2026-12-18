@@ -431,7 +431,7 @@ mod tests {
         let buf = term.backend().buffer().clone();
         // First item row sits under the block border of the list body.
         assert_eq!(
-            buf[(5, 4)].bg,
+            buf[(5, 5)].bg,
             strip(),
             "playlists selection must use the same band as tracks/now playing"
         );
@@ -490,23 +490,23 @@ mod tests {
         assert_eq!(hit(3, 0), Some(Hit::Tab(Tab::Playlists)));
         assert_eq!(hit(13, 0), Some(Hit::Tab(Tab::Tracks)));
         assert_eq!(hit(22, 0), Some(Hit::Tab(Tab::NowPlaying)));
-        // Stopped, the now-playing block is two rows of border: the transport
-        // glyph slot is the first inner cell of the only inner line.
+        // Stopped, the now-playing block is three rows: border, the head
+        // line, border. The transport glyph is its first two cells.
         assert_eq!(hit(1, 2), Some(Hit::Transport));
-        // Stopped, the list block starts at row 3: border 3, header 4, data 5-6.
-        assert_eq!(hit(50, 5), Some(Hit::TrackRow(0)));
-        assert_eq!(hit(50, 6), Some(Hit::TrackRow(1)));
-        assert_eq!(hit(50, 7), None);
-        assert_eq!(hit(0, 4), None, "the border is not clickable");
+        // Stopped, the list block starts at row 4: border 4, header 5, data 6-7.
+        assert_eq!(hit(50, 6), Some(Hit::TrackRow(0)));
+        assert_eq!(hit(50, 7), Some(Hit::TrackRow(1)));
+        assert_eq!(hit(50, 8), None);
+        assert_eq!(hit(0, 5), None, "the border is not clickable");
         // The header row is a hit target: right-click opens the column menu.
-        assert_eq!(hit(50, 4), Some(Hit::Header));
+        assert_eq!(hit(50, 5), Some(Hit::Header));
     }
 
     #[test]
     fn hover_underlines_the_row_under_the_pointer() {
         let mut app = app_with_cover();
         // A Moved event sets hover immediately; the draw then paints it.
-        app.mouse_pos = Some((50, 5));
+        app.mouse_pos = Some((50, 6));
         app.hover = Some(Hit::TrackRow(0));
         let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
         term.draw(|f| super::draw(f, &mut app)).unwrap();
@@ -514,7 +514,7 @@ mod tests {
         // Title column of the first data row carries the underline ...
         let buf = term.backend().buffer();
         assert!(
-            buf.cell((10u16, 5u16))
+            buf.cell((10u16, 6u16))
                 .unwrap()
                 .modifier
                 .contains(Modifier::UNDERLINED),
@@ -522,14 +522,14 @@ mod tests {
         );
         // ... and the row below (not hovered) does not.
         assert!(
-            !buf.cell((10u16, 6u16))
+            !buf.cell((10u16, 7u16))
                 .unwrap()
                 .modifier
                 .contains(Modifier::UNDERLINED),
             "only the hovered row is underlined"
         );
         // Moving the pointer re-derives hover on the next draw.
-        app.mouse_pos = Some((50, 6));
+        app.mouse_pos = Some((50, 7));
         term.draw(|f| super::draw(f, &mut app)).unwrap();
         assert_eq!(app.hover, Some(Hit::TrackRow(1)));
     }
@@ -559,7 +559,7 @@ mod tests {
             "only the hovered title is underlined"
         );
         // Moving away clears the underline on the next draw.
-        app.mouse_pos = Some((50, 5));
+        app.mouse_pos = Some((50, 6));
         term.draw(|f| super::draw(f, &mut app)).unwrap();
         assert_eq!(app.hover, Some(Hit::TrackRow(0)));
         let buf = term.backend().buffer();

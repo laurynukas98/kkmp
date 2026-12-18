@@ -789,14 +789,14 @@ fn click(col: u16, row: u16) -> crossterm::event::MouseEvent {
 fn mouse_clicks_select_and_a_double_click_plays() {
     let mut a = loaded("mouse-select");
     draw_hits(&mut a);
-    assert!(a.on_mouse(click(50, 5)));
+    assert!(a.on_mouse(click(50, 6)));
     assert_eq!(a.track_state.selected(), Some(0));
     // A single click elsewhere only moves the selection.
-    assert!(a.on_mouse(click(50, 6)));
+    assert!(a.on_mouse(click(50, 7)));
     assert_eq!(a.track_state.selected(), Some(1));
     assert_eq!(a.audio.playing_index(), None);
     // The second click on the same row activates it.
-    assert!(a.on_mouse(click(50, 6)));
+    assert!(a.on_mouse(click(50, 7)));
     assert!(a.audio.playing_index().is_some());
 }
 
@@ -851,10 +851,10 @@ fn mouse_moved_events_track_the_hovered_row() {
     let mut a = app("mouse-hover", 5);
     draw_hits(&mut a);
     let moved = |col: u16, row: u16| mouse(crossterm::event::MouseEventKind::Moved, col, row);
-    assert!(a.on_mouse(moved(50, 5)), "first hover change repaints");
+    assert!(a.on_mouse(moved(50, 6)), "first hover change repaints");
     assert_eq!(a.hover, Some(Hit::TrackRow(0)));
-    assert!(!a.on_mouse(moved(50, 5)), "same cell does not repaint");
-    assert!(a.on_mouse(moved(50, 6)));
+    assert!(!a.on_mouse(moved(50, 6)), "same cell does not repaint");
+    assert!(a.on_mouse(moved(50, 7)));
     assert_eq!(a.hover, Some(Hit::TrackRow(1)));
 }
 
@@ -1209,7 +1209,7 @@ fn right_click_opens_and_the_mouse_can_use_the_menu() {
     let right = mouse(
         crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
         50,
-        6,
+        7,
     );
     assert!(a.on_mouse(right));
     let m = a
@@ -1229,7 +1229,7 @@ fn right_click_opens_and_the_mouse_can_use_the_menu() {
     // A redraw registers the popup's hit rects; clicking its first entry
     // ("Remove from playlist") removes the track.
     draw_hits(&mut a);
-    assert!(a.on_mouse(click(52, 8)));
+    assert!(a.on_mouse(click(52, 9)));
     assert!(a.menu.is_none(), "activating an entry closes the menu");
     assert_eq!(a.playlist.len(), 2);
 
@@ -1239,7 +1239,7 @@ fn right_click_opens_and_the_mouse_can_use_the_menu() {
     a.on_mouse(mouse(
         crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
         50,
-        5,
+        6,
     ));
     assert!(a.menu.is_some());
     assert!(a.on_mouse(click(50, 15)));

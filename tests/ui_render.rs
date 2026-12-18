@@ -223,8 +223,12 @@ fn filter_narrows_the_list_without_losing_the_status_count() {
         "matching row should show:\n{}",
         s.dump()
     );
-    assert!(
-        !s.contains("First Song"),
+    // The now playing box still names the loaded track while the list is
+    // filtered, so the hidden-row check counts how often it appears: once in
+    // the box, never as a list row.
+    assert_eq!(
+        s.lines.iter().filter(|l| l.contains("First Song")).count(),
+        1,
         "non-matching rows must be hidden:\n{}",
         s.dump()
     );
@@ -279,8 +283,8 @@ fn long_titles_are_truncated_not_wrapped_over_the_row() {
     a.queue.note_added();
     a.rebuild_rows();
     let s = render(&mut a, 60, 20);
-    // The title is cut to the column width, so it cannot spill onto a second row:
-    // one track must produce exactly one row.
+    // The title is cut to the column width, so it cannot spill onto a second
+    // row: the box head and the table row each appear exactly once.
     let hits: Vec<&String> = s
         .lines
         .iter()
@@ -288,8 +292,8 @@ fn long_titles_are_truncated_not_wrapped_over_the_row() {
         .collect();
     assert_eq!(
         hits.len(),
-        1,
-        "a long title must stay on a single row:\n{}",
+        2,
+        "a long title must stay on a single row (box head + table row):\n{}",
         s.dump()
     );
     for l in &s.lines {
@@ -566,9 +570,11 @@ fn deleting_from_a_scrolled_playlist_list_refreshes_the_panel() {
     let mut a = App::new(store, 1, false, 3, 6);
     a.refresh_playlists();
     a.tab = Tab::Playlists;
-    // Scroll to the bottom so the offset is well past zero.
+    // Scroll to the bottom so the offset is well past zero. The screen is
+    // tall enough that the whole remaining list fits after the delete, which
+    // is what "the neighbours stay" is about.
     a.playlists_state.select(Some(5));
-    let scrolled = render(&mut a, 100, 10);
+    let scrolled = render(&mut a, 100, 12);
     assert!(
         a.playlist_offset > 0,
         "setup should have scrolled: {}",
@@ -577,14 +583,15 @@ fn deleting_from_a_scrolled_playlist_list_refreshes_the_panel() {
 
     a.delete_playlist("a3");
 
-    let after = render(&mut a, 100, 10);
-    let rows: Vec<&String> = after.lines.iter().take(8).collect();
+    let after = render(&mut a, 100, 12);
+    // Everything but the status line: that one legitimately echoes the name.
+    let rows: Vec<&String> = after.lines.iter().take(11).collect();
     assert!(
         !rows.iter().any(|l| l.contains("a3")),
         "ghost row after deleting from a scrolled list:\n{}",
         after.dump()
     );
-    // The panel is scrolled, so only the tail of the five is on screen.
+    // The panel is scrolled, so the tail of the five is what stays on screen.
     assert!(
         after.contains("playlists (5)"),
         "the count should drop:\n{}",

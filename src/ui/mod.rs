@@ -113,7 +113,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let now_h = if app.audio.playing_index().is_some() {
         4
     } else {
-        2
+        // Stopped keeps one inner row: the box stays readable (glyph, title,
+        // position of the last track) instead of collapsing to bare borders.
+        3
     };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
