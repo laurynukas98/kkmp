@@ -203,3 +203,70 @@ OPTIONS:
 IN THE TUI:
     :help                   keys and commands
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_args(args: &[&str]) -> Result<Command> {
+        parse(&mut args.iter().map(|s| s.to_string()))
+    }
+
+    fn run(args: &[&str]) -> Options {
+        match parse_args(args).unwrap() {
+            Command::Run(o) => o,
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn flags_and_their_aliases_parse_the_same() {
+        let a = run(&["--load", "X"]);
+        let b = run(&["--load-playlist", "X"]);
+        assert_eq!(a.load, b.load, "the long alias means the same");
+        assert_eq!(a.load.as_deref(), Some("X"));
+
+        let folder = run(&["music", "--new", "Y"]);
+        let alias = run(&["music", "--new-playlist", "Y"]);
+        assert_eq!(folder.new_playlist, alias.new_playlist);
+        assert_eq!(folder.new_playlist.as_deref(), Some("Y"));
+
+        // The bare words work as subcommands too.
+        assert_eq!(parse_args(&["help"]).unwrap(), Command::Help);
+        assert_eq!(parse_args(&["version"]).unwrap(), Command::Version);
+    }
+
+    #[test]
+    fn double_dash_protects_folders_starting_with_a_dash() {
+        let o = run(&["--", "-not-a-flag"]);
+        assert_eq!(o.source, Some(PathBuf::from("-not-a-flag")));
+    }
+
+    #[test]
+    fn mistakes_are_named_back_at_the_user() {
+        // Two folders, an unknown option, a value-less flag at the end, a
+        // bad repeat mode, and an out-of-range volume.
+        assert!(parse_args(&["a", "b"]).is_err(), "one folder at most");
+        assert!(parse_args(&["--frobnicate"]).is_err());
+        assert!(parse_args(&["--volume"]).is_err(), "a value is required");
+        assert!(parse_args(&["--repeat", "loud"]).is_err());
+        assert!(parse_args(&["--volume", "101"]).is_err());
+        assert!(parse_args(&["--max-depth", "deep"]).is_err());
+    }
+
+    #[test]
+    fn repeat_accepts_its_synonyms() {
+        assert_eq!(run(&["--repeat", "track"]).repeat, Some(Repeat::One));
+        assert_eq!(run(&["--repeat", "none"]).repeat, Some(Repeat::Off));
+        assert_eq!(run(&["--repeat", "playlist"]).repeat, Some(Repeat::All));
+        assert_eq!(run(&[]).repeat, None, "absent stays absent");
+    }
+
+    #[test]
+    fn volume_reads_percent_signs_and_scales_to_zero_one() {
+        assert_eq!(run(&["--volume", "50"]).volume, Some(0.5));
+        assert_eq!(run(&["--volume", "50%"]).volume, Some(0.5));
+        assert_eq!(run(&["--volume", "0"]).volume, Some(0.0));
+        assert_eq!(run(&[]).volume, None, "absent stays absent");
+    }
+}
