@@ -156,7 +156,8 @@ fn walk(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<Track>) {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        // Skip hidden files/dirs and symlinked dirs (avoids cycles).
+        // Skip hidden files/dirs; a symlinked dir stays skipped (avoids
+        // cycles), but a symlink to a file must still be a track.
         if name.starts_with('.') {
             continue;
         }
@@ -164,15 +165,26 @@ fn walk(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<Track>) {
             Ok(ft) => ft,
             Err(_) => continue,
         };
-        if ft.is_dir() {
+        // On Unix the link reports itself: follow it once so a linked audio
+        // file is found. Anything the link does not resolve to a plain file
+        // (dirs, broken links) is skipped.
+        let is_dir = if ft.is_symlink() {
+            match std::fs::metadata(&path) {
+                Ok(m) if m.is_file() => false,
+                Ok(_) | Err(_) => continue,
+            }
+        } else {
+            ft.is_dir()
+        };
+        if is_dir {
             walk(&path, depth + 1, max_depth, out);
-        } else if ft.is_file() && is_audio_file(&path) {
+        } else if is_audio_file(&path) {
             let mut t = Track::new(path.clone());
             if let Ok(m) = std::fs::metadata(&path) {
                 t.file_size = Some(m.len());
             }
             out.push(t);
-        } else if ft.is_file() && archive::is_archive(&path) {
+        } else if archive::is_archive(&path) {
             // Audio inside the archive becomes tracks of their own; the
             // archive itself is never touched beyond listing it.
             if let Ok(inner) = archive::list_audio_entries(&path) {
@@ -512,6 +524,40 @@ FILE \"img.wav\" WAVE
   TITLE \"Two\"
   INDEX 01 00:02:00
 ";
+
+    /// A symlink to an audio file is a track; a symlink to a directory is
+    /// still skipped (the cycle guard).
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_audio_files_are_scanned_but_linked_dirs_are_not() {
+        let dir = std::env::temp_dir().join(format!("kkmp_symlink_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::write(dir.join("real/song.wav"), b"x").unwrap();
+        std::os::unix::fs::symlink(dir.join("real/song.wav"), dir.join("linked.wav")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("linked-dir")).unwrap();
+        let tracks = scan_dir(&dir, 2);
+        let names: Vec<String> = tracks
+            .iter()
+            .map(|t| {
+                t.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let has = |n: &str| names.iter().any(|x| x == n);
+        assert!(has("song.wav"), "the real file is found: {names:?}");
+        assert!(
+            has("linked.wav"),
+            "a symlink to a file is a track: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.contains("linked-dir")),
+            "a linked dir must not be walked (cycles): {names:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_sibling_cue_expands_the_image_into_pseudo_tracks() {
