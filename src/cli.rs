@@ -190,7 +190,8 @@ OPTIONS:
     --shuffle               Shuffle the queue
     --repeat <m>            off (default) | all | one
     --volume <0-100>        Start at this volume (default 100)
-    --config <path>         Playlist dir (default ~/.config/kkmp/playlists)
+    --config <path>         Playlist dir ($KKMP_HOME or the platform config
+                            dir, e.g. ~/.config/kkmp; see README)
     --probe                 (default) read durations/tags while scanning
     --no-probe              skip the metadata pass (fastest scan)
     --max-depth <n>         Folder scan depth (default 6)
