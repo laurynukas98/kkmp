@@ -7,6 +7,17 @@
 set -euo pipefail
 
 DEST="${1:-$HOME/Music/Demo}"
+
+# rm -rf only ever targets the throwaway demo dir; a mistyped argument must
+# not take out a real directory. (An empty argument cannot reach here: the
+# ${1:-...} default above replaces it.)
+case "$DEST" in
+  "/"|"$HOME")
+    echo "make-demo-library.sh: refusing to wipe '$DEST' (pass a target-dir)" >&2
+    exit 1
+    ;;
+esac
+
 command -v ffmpeg >/dev/null || { echo "ffmpeg is required to generate the demo tracks" >&2; exit 1; }
 
 rm -rf "$DEST"
