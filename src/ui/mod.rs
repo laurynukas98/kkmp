@@ -7,7 +7,8 @@ use ratatui::widgets::{
 use ratatui::Frame;
 
 use crate::app::{
-    fmt_time, fmt_time_opt, App, Col, Cols, Focus, Menu, MenuKind, MenuTarget, Mode, Tab, ViewRow,
+    fmt_time, fmt_time_opt, App, Col, Cols, Focus, GroupBy, Menu, MenuKind, MenuTarget, Mode, Tab,
+    ViewRow,
 };
 use crate::audio::VIZ_BANDS;
 use crate::playlist::{Playlist, RepeatMode};

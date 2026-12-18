@@ -139,7 +139,7 @@ The mouse works too: click to select, double-click to play or open,
 click/drag the progress bar to seek, click tabs and the header's shuffle /
 repeat, wheel scrolls, right-click a track for its context menu, right-click
 a playlist in the Playlists tab to delete it, and right-click the table
-header for the column menu.
+header for the column and grouping menu.
 
 ### Columns
 
@@ -147,9 +147,12 @@ The table shows `#`, `TITLE`, `ARTIST`, `LENGTH` by default. Right-clicking
 the header opens a menu with every column — a tick (`✓`) marks the ones that
 are on screen, a blank marks a hidden one — and toggling keeps the menu open
 so several columns can be set in one go: `FORMAT` (mp3 / flac / ogg / …),
-`YEAR`, `ALBUM` next to the classic four. The choice is stored in the session
-file, so it survives a restart; sessions written by older kkmp fall back to
-the default four.
+`YEAR`, `ALBUM` next to the classic four. The same menu also chooses how the
+list is grouped — `Group: off / artist / album / year` puts a separator line
+before each section, sorted and stable inside it — and `:group artist`
+does the same from the command line. Both choices are stored in the session
+file, so they survive a restart; sessions written by older kkmp fall back to
+the default four columns and no grouping.
 
 ## Commands
 
@@ -163,6 +166,7 @@ Press `:` to open the command line (`:help` lists everything). The common ones:
 :seek 90 | :seek -30 | :seek 1:30
 :vol 40 · :mute · :shuffle on|off · :repeat off|all|one
 :remove [n] · :up · :down · :sort · :clear
+:group artist|album|year|off   group the track list into sections
 :add-to NAME         add the selected track to another playlist
 :paths on|off        show file names instead of tags
 :quit [--force]

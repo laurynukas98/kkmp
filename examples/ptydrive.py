@@ -229,6 +229,20 @@ def main():
     print("\n".join(scr.lines()[-4:]))
     expect("unknown command is named back at the user", "unknown command :badcmd", scr.text())
 
+    # Grouping draws a separator line before each section of the list.
+    send([":group artist"])
+    send(["\r"])
+    drain(0.6)
+    print("\n=== FRAME 6b: :group artist ===")
+    expect(
+        "grouping draws its separators",
+        "\u258d",
+        scr.text()
+    )
+    send([":group off"])
+    send(["\r"])
+    drain(0.4)
+
     # `q` must refuse while the playlist has memory-only edits (a plain scan
     # starts dirty; --new saves at startup) and tell the user what to do.
     send(["q"])

@@ -1452,6 +1452,7 @@ fn the_column_choice_survives_a_restart() {
     let mut a = app_in(&dir, 2);
     a.cols.year = true;
     a.cols.album = true;
+    a.group_by = GroupBy::Album;
     let path = music_player::session::path_for(&dir.join("cfg"));
     music_player::session::save(&path, &a.session());
 
@@ -1463,6 +1464,11 @@ fn the_column_choice_survives_a_restart() {
         "the choice comes back with the session"
     );
     assert!(!b.cols.format, "untouched columns stay at their default");
+    assert_eq!(
+        b.group_by,
+        GroupBy::Album,
+        "the grouping choice comes back too"
+    );
 }
 
 #[test]
@@ -2262,6 +2268,63 @@ fn moving_within_a_group_swaps_neighbours_and_follows_the_track() {
         "stays at the group end"
     );
     assert_eq!(a.status, "Already at the end of the group");
+}
+
+#[test]
+fn the_group_command_switches_the_view_and_says_so() {
+    let mut a = tagged_app("group-command");
+    command(&mut a, "group artist");
+    assert_eq!(a.group_by, GroupBy::Artist);
+    assert_eq!(headers(&a), vec!["Alpha", "Beta", "Gamma"]);
+    assert_eq!(a.status, "Grouped by artist");
+
+    command(&mut a, "group off");
+    assert_eq!(a.group_by, GroupBy::Off);
+    assert!(a.view.iter().all(|r| r.track().is_some()));
+    assert_eq!(a.status, "Grouping off");
+
+    // A mode that does not exist is reported, not silently accepted.
+    command(&mut a, "group genre");
+    assert_eq!(
+        a.error.as_deref(),
+        Some("group takes off|artist|album|year, got genre")
+    );
+    assert_eq!(a.group_by, GroupBy::Off, "a bad mode changes nothing");
+
+    // A bare :group asks for its argument instead of guessing.
+    command(&mut a, "group");
+    assert_eq!(a.error.as_deref(), Some(":group needs an argument"));
+}
+
+#[test]
+fn the_header_menu_offers_the_grouping_choices() {
+    let dir = fixture("group-menu");
+    let mut a = app_in(&dir, 3);
+    draw_hits(&mut a);
+
+    let (x, y) = find_hit(&a, |h| matches!(h, Hit::Header)).expect("header is a hit target");
+    a.on_mouse(right_click(x, y));
+    let menu = a.menu.as_ref().unwrap();
+    assert_eq!(menu.kind, music_player::app::MenuKind::Cols);
+    // The seven columns first, then the four grouping choices.
+    assert_eq!(a.menu_len(), 7 + 4);
+
+    // Entry 9 is "Group: Album" (7: off, 8: artist, 9: album, 10: year).
+    draw_hits(&mut a);
+    let (xx, yy) = find_hit(&a, |h| matches!(h, Hit::MenuEntry(9))).expect("album entry");
+    a.on_mouse(right_click(xx, yy));
+    assert_eq!(a.group_by, GroupBy::Album);
+    assert!(
+        a.menu.is_some(),
+        "the menu stays open so the tick updates in place"
+    );
+
+    // Picking off again removes the separators.
+    draw_hits(&mut a);
+    let (xx, yy) = find_hit(&a, |h| matches!(h, Hit::MenuEntry(7))).expect("off entry");
+    a.on_mouse(right_click(xx, yy));
+    assert_eq!(a.group_by, GroupBy::Off);
+    assert!(a.view.iter().all(|r| r.track().is_some()));
 }
 
 #[test]

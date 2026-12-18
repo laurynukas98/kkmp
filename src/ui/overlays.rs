@@ -62,8 +62,10 @@ pub(crate) fn draw_context_menu(
         MenuKind::Playlist => (vec!["Delete playlist".to_string()], " playlist "),
         // A tick means the column is on the screen; a blank means it is
         // hidden. Toggling keeps the menu open so the marks update in place.
-        MenuKind::Cols => (
-            Col::ALL
+        // The grouping choices live here too: the section separators of the
+        // track list are configured right where the columns are.
+        MenuKind::Cols => {
+            let mut entries: Vec<String> = Col::ALL
                 .iter()
                 .map(|c| {
                     format!(
@@ -76,9 +78,16 @@ pub(crate) fn draw_context_menu(
                         c.label()
                     )
                 })
-                .collect(),
-            " columns ",
-        ),
+                .collect();
+            entries.extend(GroupBy::ALL.iter().map(|g| {
+                format!(
+                    "{} Group: {}",
+                    if app.group_by == *g { "\u{2713}" } else { " " },
+                    g.label()
+                )
+            }));
+            (entries, " table ")
+        }
     };
 
     // Windowing: when the list is longer than the screen allows, keep the
@@ -228,7 +237,7 @@ pub(crate) fn help_lines() -> Vec<Line<'static>> {
         ),
         (
             "right-click header",
-            "show / hide columns; a tick marks the shown ones",
+            "show / hide columns and choose the list grouping",
         ),
         (
             "enter in Playlists",
@@ -267,6 +276,7 @@ pub(crate) fn help_lines() -> Vec<Line<'static>> {
         (":repeat off|all|one", "repeat mode"),
         (":remove [n] | :up | :down", "edit the playlist"),
         (":sort", "sort by artist then title"),
+        (":group artist|album|year|off", "group the track list into sections"),
         (":clear tracks", "remove every track from this playlist"),
         (":add-to NAME", "add the selected track to another playlist"),
         (":probe", "read durations and tags for tracks missing them"),

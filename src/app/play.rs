@@ -84,6 +84,7 @@ impl App {
             shuffle_seed: self.queue.seed(),
             repeat: self.repeat,
             cols: self.cols,
+            group_by: self.group_by,
         }
     }
 
@@ -95,9 +96,11 @@ impl App {
     /// `force_paused` is `--start-paused`: the track loads without opening a
     /// sound window, even when the session was playing when it was saved.
     pub fn restore_session(&mut self, s: &Session, force_paused: bool) {
-        // Column choice applies whether or not a playlist comes back with
-        // the session.
+        // Column and grouping choices apply whether or not a playlist comes
+        // back with the session.
         self.cols = s.cols;
+        self.group_by = s.group_by;
+        self.rebuild_view();
         let Some(name) = s.playlist.clone() else {
             return;
         };

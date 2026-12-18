@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::app::Cols;
+use crate::app::{Cols, GroupBy};
 use crate::playlist::RepeatMode;
 
 /// A snapshot of the playback state, saved periodically while kkmp runs and
@@ -30,6 +30,10 @@ pub struct Session {
     /// the default four columns.
     #[serde(default)]
     pub cols: Cols,
+    /// The track list's grouping choice. Sessions written before this field
+    /// existed fall back to no grouping.
+    #[serde(default)]
+    pub group_by: GroupBy,
 }
 
 impl Default for Session {
@@ -45,6 +49,7 @@ impl Default for Session {
             shuffle_seed: 0,
             repeat: RepeatMode::default(),
             cols: Cols::default(),
+            group_by: GroupBy::Off,
         }
     }
 }

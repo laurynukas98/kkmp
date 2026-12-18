@@ -793,6 +793,7 @@ impl App {
                 }
             }
             AppCommand::Move(delta) => self.move_selected(delta, false),
+            AppCommand::Group(mode) => self.set_grouping(mode),
             AppCommand::Sort => self.sort_current(),
             AppCommand::ClearTracks => self.clear_current(),
             AppCommand::AddTo(name) => match self.selected_track() {

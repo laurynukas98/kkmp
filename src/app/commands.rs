@@ -31,6 +31,7 @@ pub enum AppCommand {
     Remove(Option<usize>),
     Move(i32),
     Sort,
+    Group(GroupBy),
     ClearTracks,
     AddTo(Option<String>),
     Probe,
@@ -183,6 +184,13 @@ pub fn parse_command(line: &str, current_filter: &str) -> std::result::Result<Ap
             other => return Err(format!("move takes up|down, got {other}")),
         },
         "sort" => AppCommand::Sort,
+        "group" => {
+            let word = arg()?;
+            AppCommand::Group(
+                GroupBy::parse(word)
+                    .ok_or_else(|| format!("group takes off|artist|album|year, got {word}"))?,
+            )
+        }
         "clear" => {
             // Bare `:clear` means "clear the filter"; `:clear tracks` empties the
             // playlist, which is destructive enough to want its own wording.

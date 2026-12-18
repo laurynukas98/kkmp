@@ -602,7 +602,7 @@ impl App {
     }
 
     /// How many entries the current menu level shows.
-    pub(crate) fn menu_len(&self) -> usize {
+    pub fn menu_len(&self) -> usize {
         match self.menu {
             Some(Menu {
                 kind: MenuKind::Root,
@@ -620,7 +620,7 @@ impl App {
             Some(Menu {
                 kind: MenuKind::Cols,
                 ..
-            }) => Col::ALL.len(),
+            }) => Col::ALL.len() + GroupBy::ALL.len(),
             _ => 0,
         }
     }
@@ -634,8 +634,15 @@ impl App {
             // Toggling keeps the menu open so several columns can be set
             // in one go; the check marks update in place.
             MenuKind::Cols => {
-                if let Some(c) = Col::ALL.get(sel) {
-                    self.cols.toggle(*c);
+                if sel < Col::ALL.len() {
+                    if let Some(c) = Col::ALL.get(sel) {
+                        self.cols.toggle(*c);
+                    }
+                } else if let Some(g) = GroupBy::ALL.get(sel - Col::ALL.len()) {
+                    // The grouping choice takes effect at once; the menu stays
+                    // open so the check mark can be seen.
+                    let g = *g;
+                    self.set_grouping(g);
                 }
             }
             MenuKind::Playlist => {
@@ -804,6 +811,23 @@ impl App {
     /// the Now Playing tab's row into the live playlist, else the visible
     /// (possibly filtered) Tracks list. The queue follows whenever the edited
     /// list is the live playlist.
+    /// Switch the grouping of the track list. The selection follows the same
+    /// track into its new group instead of staying on a row number.
+    pub fn set_grouping(&mut self, g: GroupBy) {
+        let track = self.selected_track();
+        self.group_by = g;
+        self.rebuild_view();
+        if let Some(t) = track {
+            if let Some(row) = self.row_of(t) {
+                self.track_state.select(Some(row));
+            }
+        }
+        self.status = match g {
+            GroupBy::Off => "Grouping off".to_string(),
+            _ => format!("Grouped by {}", g.label()),
+        };
+    }
+
     pub fn move_selected(&mut self, delta: i32, from_now: bool) {
         let live = from_now || !self.browsing();
         // Both branches end with `to`: the position the selected track swaps
