@@ -2,8 +2,8 @@
 # One entry point for every check kkmp has. CI runs exactly this script, so a
 # green local run and a green CI run mean the same thing.
 #
-#   ./scripts/check.sh                 # fmt + clippy + the 76 headless tests
-#   ./scripts/check.sh --real-audio    # ...on a real sound card, incl. the ignored test (77)
+#   ./scripts/check.sh                 # fmt + clippy + the headless test suite
+#   ./scripts/check.sh --real-audio    # ...on a real sound card, incl. the ignored test
 #   ./scripts/check.sh --with-pty      # ...plus the real-TUI-in-a-real-pty driver (needs ffmpeg)
 #   ./scripts/check.sh --pty-only      # just the pty driver (what CI runs as step 2)
 #
