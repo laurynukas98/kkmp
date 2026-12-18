@@ -262,6 +262,7 @@ pub(crate) fn help_lines() -> Vec<Line<'static>> {
             "scan a folder recursively and add its audio files",
         ),
         (":add-file F", "add one file"),
+        (":add-url URL [NAME]", "add an internet radio station (http only)"),
         (":save | :save-as N", "write the playlist (as a new name)"),
         (":new N / :open N", "create / load a playlist"),
         (":list", "list saved playlists"),

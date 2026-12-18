@@ -154,12 +154,28 @@ does the same from the command line. Both choices are stored in the session
 file, so they survive a restart; sessions written by older kkmp fall back to
 the default four columns and no grouping.
 
+### Radio
+
+`:add-url http://host/stream [NAME]` (or `:radio …`) adds an internet radio
+station; `:add-file LIST.m3u` loads a station list, and a folder scan
+(`:add FOLDER`) picks up `.m3u` files it finds, resolving their relative
+paths against the list's own directory. Stations are ordinary playlist
+entries: the name you give them is theirs for good. What the stream says is
+playing — its Icecast/Shoutcast metadata — shows up in **Now Playing** next
+to a `● LIVE` badge, and never in the list.
+
+Plain `http://` only: kkmp carries no TLS stack, so an `https://` station is
+refused with a message rather than half-supported. A live stream cannot be
+seeked, and the app says so instead of pretending.
+
 ## Commands
 
 Press `:` to open the command line (`:help` lists everything). The common ones:
 
 ```
 :add FOLDER          scan a folder and add its audio files
+:add-url URL [NAME]  add an internet radio station (plain http:// only)
+:add-file LIST.m3u   add stations (and files) from an M3U list
 :save / :save-as N   write the playlist (optionally under a new name)
 :new N / :open N     create / load a playlist
 :play :pause :next :prev :restart

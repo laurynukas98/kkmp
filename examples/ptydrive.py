@@ -243,6 +243,18 @@ def main():
     send(["\r"])
     drain(0.4)
 
+    # Radio: a station joins the list under the name it was given.
+    send([":add-url http://127.0.0.1:9/fm Station Nine"])
+    send(["\r"])
+    drain(0.6)
+    print("\n=== FRAME 6c: :add-url ===")
+    expect(
+        "the station keeps its given name",
+        "Station Nine",
+        scr.text()
+    )
+    expect("the status says what was added", "(radio)", scr.text())
+
     # `q` must refuse while the playlist has memory-only edits (a plain scan
     # starts dirty; --new saves at startup) and tell the user what to do.
     send(["q"])

@@ -446,7 +446,15 @@ fn draw_now_playing(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap)
         PLAY
     };
 
+    let is_stream = track.is_some_and(|t| t.is_stream());
     let (title, artist) = match track {
+        // A live station shows the stream's own metadata here and only
+        // here: the playlist entry keeps the name it was added under,
+        // however the station describes itself minute to minute.
+        Some(t) if t.is_stream() => match app.audio.radio_meta() {
+            Some(m) => (m.title, m.artist.unwrap_or_default()),
+            None => (t.display_title(), String::new()),
+        },
         Some(t) => (t.display_title(), t.display_artist()),
         None if playing => ("(loading...)".into(), String::new()),
         None if app.playlist.is_empty() => ("no tracks yet".into(), String::new()),
@@ -459,25 +467,35 @@ fn draw_now_playing(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap)
     // row it used to live on. Widths are taken before the spans move the
     // title/artist strings.
     let stats = track_stats(app);
-    let head_w = 2 + dwidth(&title) + 2 + dwidth(&artist);
+    // The badge has its own width: the right-aligned stats must not crowd it.
+    const LIVE_BADGE: &str = "\u{25cf} LIVE  ";
+    let head_w =
+        2 + dwidth(&title) + 2 + dwidth(&artist) + if is_stream { dwidth(LIVE_BADGE) } else { 0 };
     let pad = (area.width as usize)
         .saturating_sub(2)
         .saturating_sub(head_w + dwidth(&stats));
-    let mut head_spans = vec![
-        Span::styled(
-            format!("{state} "),
-            Style::default()
-                .fg(if playing && !app.audio.is_paused() {
-                    Color::Green
-                } else {
-                    Color::DarkGray
-                })
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
-        Span::raw("  "),
-        Span::styled(artist, Style::default().fg(Color::Gray)),
-    ];
+    let mut head_spans = vec![Span::styled(
+        format!("{state} "),
+        Style::default()
+            .fg(if playing && !app.audio.is_paused() {
+                Color::Green
+            } else {
+                Color::DarkGray
+            })
+            .add_modifier(Modifier::BOLD),
+    )];
+    if is_stream {
+        head_spans.push(Span::styled(
+            LIVE_BADGE,
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+    }
+    head_spans.push(Span::styled(
+        title,
+        Style::default().add_modifier(Modifier::BOLD),
+    ));
+    head_spans.push(Span::raw("  "));
+    head_spans.push(Span::styled(artist, Style::default().fg(Color::Gray)));
     if !stats.is_empty() {
         head_spans.push(Span::raw(" ".repeat(pad)));
         head_spans.push(Span::styled(stats, Style::default().fg(Color::DarkGray)));
@@ -574,14 +592,21 @@ fn draw_now_playing(f: &mut Frame, app: &mut App, area: Rect, hits: &mut HitMap)
 fn draw_seek_bar(f: &mut Frame, app: &App, area: Rect) {
     let pos = app.audio.position();
     let dur = app.current_duration();
+    // A live stream has no position and no end: the bar says so instead of
+    // showing a time that never moves.
+    let is_stream = app.current_track().is_some_and(|t| t.is_stream());
     // Elapsed / total time instead of ratatui's default percentage label.
-    let label = match dur {
-        Some(d) if d.as_secs_f64() > 0.0 => format!(
-            "{} / {}",
-            crate::app::fmt_time(pos.min(d)),
-            crate::app::fmt_time(d)
-        ),
-        _ => String::from("--:-- / --:--"),
+    let label = if is_stream {
+        format!("{} LIVE", "\u{25cf}")
+    } else {
+        match dur {
+            Some(d) if d.as_secs_f64() > 0.0 => format!(
+                "{} / {}",
+                crate::app::fmt_time(pos.min(d)),
+                crate::app::fmt_time(d)
+            ),
+            _ => String::from("--:-- / --:--"),
+        }
     };
     let frac = match dur {
         Some(d) if d.as_secs_f64() > 0.0 => (pos.as_secs_f64() / d.as_secs_f64()).clamp(0.0, 1.0),

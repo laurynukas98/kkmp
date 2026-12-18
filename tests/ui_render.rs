@@ -644,3 +644,29 @@ fn removing_a_track_updates_the_count_in_the_panel() {
         after.dump()
     );
 }
+
+/// A live station shows its own name in the list and says LIVE in Now
+/// Playing; whatever metadata the stream would publish belongs to that box
+/// only, never to the list entry.
+#[test]
+fn a_stream_shows_live_and_keeps_its_station_name() {
+    let mut a = app("radio-render");
+    let mut t = Track::new("http://radio.example/live");
+    t.title = Some("Station Nine".into());
+    a.playlist.add(t);
+    a.queue.note_added();
+    a.rebuild_rows();
+    a.audio.set_playing_index(0);
+
+    a.tab = Tab::Tracks;
+    let list = render(&mut a, 100, 24);
+    assert!(list.contains("Station Nine"), "{}", list.dump());
+
+    a.tab = Tab::NowPlaying;
+    let now = render(&mut a, 100, 24);
+    assert!(now.contains("LIVE"), "{}", now.dump());
+    assert!(
+        now.contains("Station Nine"),
+        "the station's own name stands in until the stream speaks"
+    );
+}
