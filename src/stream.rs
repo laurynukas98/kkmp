@@ -153,6 +153,19 @@ pub fn resolve_location(base: &Url, location: &str) -> Result<Url, String> {
 /// a stream that idles its metadata never overwrites a real one with blanks.
 pub fn parse_icy_payload(bytes: &[u8]) -> Option<RadioMeta> {
     let text = String::from_utf8_lossy(bytes);
+    // A server that miscounts its own block length leaves every later block
+    // boundary inside the audio, and the "blocks" read back from it are
+    // random bytes -- seen in the wild on an AIS streaming server that
+    // announced 6-byte blocks and then sent an 80-byte string, which painted
+    // binary noise into the Now Playing title. Real metadata is text: at most
+    // a stray replacement character from a title cut mid-character. A block
+    // that is mostly replacement characters is not metadata, whatever shape
+    // it has, and is dropped before it can reach the screen.
+    let total = text.chars().count();
+    let broken = text.matches('\u{FFFD}').count();
+    if broken * 20 > total * 3 {
+        return None;
+    }
     // NUL padding is stripped; surrounding whitespace is *not* trimmed off
     // the raw Icecast form, because " - Title" splits into "(no artist)" +
     // "Title" only while its leading space is still there.
@@ -754,6 +767,30 @@ mod tests {
         );
         // ...but an empty title is: there is nothing to show.
         assert_eq!(parse_icy_payload(b"Artist - "), None);
+    }
+
+    #[test]
+    fn a_block_of_random_bytes_is_not_metadata() {
+        // Captured from a real station whose server miscounts its block
+        // length: once the framing slips, every "block" read back is audio.
+        // Whatever shape such a block has, it must never reach the screen.
+        let garbage: &[u8] = b"\x1a\xa002h\x97\x91\x92\x89&\x1c\x12\x186\x12\x84\x06(\x04\x9ay\x08`aH\x10\x9aleQ\x81A\xa3\x00\x10\x11\xa4\xc2@ul\x9f\x8e\xab\x0c\x12\xe069|\xb1\xe4\x03B\x12\xac\x83DbH";
+        assert_eq!(parse_icy_payload(garbage), None);
+    }
+
+    #[test]
+    fn a_title_cut_mid_character_still_parses() {
+        // A station whose title is cut between two bytes of one character
+        // loses at most a replacement character -- the block is still real
+        // metadata and must survive the garbage filter.
+        let cut = b"Late Night - \xe6\xb7";
+        assert_eq!(
+            parse_icy_payload(cut),
+            Some(RadioMeta {
+                artist: Some("Late Night".into()),
+                title: "\u{FFFD}".into()
+            })
+        );
     }
 
     #[test]
