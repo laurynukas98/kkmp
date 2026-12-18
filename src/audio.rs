@@ -62,6 +62,9 @@ pub enum Event {
     Finished { path: PathBuf },
     /// The file could not be opened or decoded.
     DecodeFailed { path: PathBuf },
+    /// A seek was attempted but did not land: the format has no usable
+    /// seek table, or the reader refused the position.
+    SeekFailed { path: PathBuf },
 }
 
 /// Cross-thread state: atomics plus one tiny mutex, so the UI thread can never
@@ -871,7 +874,16 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
                             sink.play();
                         }
                         if let Some(pos) = pending_seek.take() {
-                            let _ = sink.try_seek(pos);
+                            // A seek that does not land must not pass in
+                            // silence: the bar snapping back alone reads as
+                            // a broken keyboard.
+                            if sink.try_seek(pos).is_err() {
+                                if let Some(t) = current.as_ref() {
+                                    let _ = events.send(Event::SeekFailed {
+                                        path: t.path.clone(),
+                                    });
+                                }
+                            }
                         }
                     }
                     None => {
@@ -895,8 +907,12 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
                 // `Sink::try_seek` *parks* the seek on an empty sink and
                 // applies it to the next source appended, so a seek that
                 // slipped past a Stop would teleport the following track.
-                if current.is_some() {
-                    let _ = sink.try_seek(pos);
+                if let Some(t) = current.as_ref() {
+                    if sink.try_seek(pos).is_err() {
+                        let _ = events.send(Event::SeekFailed {
+                            path: t.path.clone(),
+                        });
+                    }
                 }
             } else {
                 pending_seek = Some(pos);

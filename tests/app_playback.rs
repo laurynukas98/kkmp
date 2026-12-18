@@ -2536,3 +2536,23 @@ fn deleting_a_playlist_refreshes_the_meta_the_panel_draws() {
     let names: Vec<&str> = c.playlist_meta.iter().map(|(n, _, _)| n.as_str()).collect();
     assert_eq!(names, vec!["Beta"], "`x` left the panel stale: {names:?}");
 }
+
+/// A seek that did not land says so: the bar snapping back in silence reads
+/// as a broken keyboard. A stale path - the queue moved under the event -
+/// stays quiet, the same rule the other worker events follow.
+#[test]
+fn a_seek_that_did_not_land_says_so() {
+    let mut a = app("seek-report", 2);
+    a.queue.jump_to(0);
+    a.audio.set_playing_index(0);
+
+    let current = a.playlist.tracks[0].path.clone();
+    a.handle_audio_event(music_player::audio::Event::SeekFailed { path: current });
+    assert_eq!(a.status, "Could not seek in this file");
+
+    a.status = String::new();
+    a.handle_audio_event(music_player::audio::Event::SeekFailed {
+        path: PathBuf::from("/no/such/file.mp3"),
+    });
+    assert!(a.status.is_empty(), "stale seek failure: {}", a.status);
+}

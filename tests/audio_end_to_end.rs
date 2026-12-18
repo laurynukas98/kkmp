@@ -59,6 +59,9 @@ fn playback_of_a_real_file_reports_progress_and_finish() {
                 Event::DecodeFailed { path } => {
                     panic!("this valid WAV should decode, failed on {}", path.display());
                 }
+                Event::SeekFailed { path } => {
+                    panic!("this valid WAV should seek, failed on {}", path.display());
+                }
             }
         }
         if finished {

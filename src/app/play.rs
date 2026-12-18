@@ -393,7 +393,8 @@ impl App {
 
     // ------------------------------------------------------------- housekeeping
 
-    /// Pull worker events (track finished / decode failed) into state changes.
+    /// Pull worker events (track finished / decode failed / seek failed) into
+    /// state changes.
     pub fn tick(&mut self) {
         self.pump_probe();
         // Desktop commands first, then the snapshot out: one tick, one round.
@@ -418,39 +419,56 @@ impl App {
             self.error = None;
         }
         for ev in self.audio.poll_events() {
-            match ev {
-                Event::Finished { path } => {
-                    let Some(cur) = self.current_index() else {
-                        continue;
-                    };
-                    match self.playlist.tracks.get(cur) {
-                        Some(t) if t.path == path => self.on_track_finished(),
-                        _ => {}
-                    }
-                }
-                Event::DecodeFailed { path } => {
-                    // The worker no longer touches the playing index; clear it
-                    // here, but only when the track that failed to decode is
-                    // still the one the queue points at.
-                    let is_current = self
-                        .current_index()
-                        .and_then(|i| self.playlist.tracks.get(i))
-                        .is_some_and(|t| t.path == path);
-                    if is_current {
-                        self.audio.clear_playing_index();
-                    }
-                    let name = path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| path.display().to_string());
-                    self.error = Some(format!("cannot play {name} (unsupported or corrupt)"));
-                    self.status = "Stopped after a decode error".into();
-                }
-            }
+            self.handle_audio_event(ev);
         }
         // A short marker, so the status never crowds out the key hints.
         if self.dirty {
             self.status = format!("{}  *unsaved", trim_status(&self.status));
+        }
+    }
+
+    /// One worker event into state changes. Split out of `tick` so the
+    /// paths can be exercised without a sound card.
+    pub fn handle_audio_event(&mut self, ev: Event) {
+        match ev {
+            Event::Finished { path } => {
+                let Some(cur) = self.current_index() else {
+                    return;
+                };
+                match self.playlist.tracks.get(cur) {
+                    Some(t) if t.path == path => self.on_track_finished(),
+                    _ => {}
+                }
+            }
+            Event::DecodeFailed { path } => {
+                // The worker no longer touches the playing index; clear it
+                // here, but only when the track that failed to decode is
+                // still the one the queue points at.
+                let is_current = self
+                    .current_index()
+                    .and_then(|i| self.playlist.tracks.get(i))
+                    .is_some_and(|t| t.path == path);
+                if is_current {
+                    self.audio.clear_playing_index();
+                }
+                let name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.error = Some(format!("cannot play {name} (unsupported or corrupt)"));
+                self.status = "Stopped after a decode error".into();
+            }
+            Event::SeekFailed { path } => {
+                // The position stays where it was; only the silence about a
+                // seek that did not land is what this replaces.
+                let is_current = self
+                    .current_index()
+                    .and_then(|i| self.playlist.tracks.get(i))
+                    .is_some_and(|t| t.path == path);
+                if is_current {
+                    self.status = "Could not seek in this file".into();
+                }
+            }
         }
     }
 }
