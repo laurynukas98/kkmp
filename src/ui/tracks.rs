@@ -291,22 +291,34 @@ pub(crate) fn update_viz(app: &mut App) {
         return;
     }
     let raw: [f32; VIZ_BANDS] = if app.audio.simulated {
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs_f32())
-            .unwrap_or(0.0);
-        let mut a = [0.0; VIZ_BANDS];
-        for (i, s) in a.iter_mut().enumerate() {
-            let f = 1.3 + i as f32 * 0.7;
-            *s = (0.35 + 0.3 * (t * f).sin() + 0.25 * (t * f * 2.7 + i as f32).sin()).max(0.0);
-        }
-        a
+        synthetic_viz(viz_clock(std::time::SystemTime::now()))
     } else {
         app.audio.levels().unwrap_or([0.0; VIZ_BANDS])
     };
     for (v, r) in app.viz.iter_mut().zip(raw) {
         *v = r.max(*v * 0.8);
     }
+}
+
+/// Seconds for the simulated wave, kept small on purpose: an f32 clock cast
+/// straight from the epoch moves in 128-second steps, which froze the wave
+/// into a still between redraws. Wrapping to ten minutes keeps every frame's
+/// step representable.
+fn viz_clock(now: std::time::SystemTime) -> f32 {
+    (now.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() % 600.0)
+        .unwrap_or(0.0)) as f32
+}
+
+/// The simulated transport's equalizer wave: a few detuned sines per band,
+/// so the header dances on a host without a sound card.
+fn synthetic_viz(t: f32) -> [f32; VIZ_BANDS] {
+    let mut a = [0.0; VIZ_BANDS];
+    for (i, s) in a.iter_mut().enumerate() {
+        let f = 1.3 + i as f32 * 0.7;
+        *s = (0.35 + 0.3 * (t * f).sin() + 0.25 * (t * f * 2.7 + i as f32).sin()).max(0.0);
+    }
+    a
 }
 
 /// The header equalizer: a row of block glyphs centred on the top line while
@@ -636,4 +648,40 @@ pub(crate) fn track_table<'a>(
             Style::default().bg(strip()).add_modifier(Modifier::BOLD)
         })
         .block(Block::default().borders(Borders::ALL).title(title))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_simulated_clock_moves_between_frames() {
+        // An f32 clock cast straight from the epoch moves in 128-second
+        // steps: two frames a redraw apart read the same second and the wave
+        // freezes into a still. Wrapped seconds must move.
+        let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_797_000_000);
+        let later = now + std::time::Duration::from_millis(120);
+        let a = viz_clock(now);
+        let b = viz_clock(later);
+        assert!(
+            (a - b).abs() > 1e-3,
+            "the clock froze between frames: {a} then {b}"
+        );
+    }
+
+    #[test]
+    fn the_simulated_wave_dances_and_varies() {
+        // Every band on one value would draw a solid bar instead of a wave.
+        let a = synthetic_viz(100.0);
+        assert!(
+            a.windows(2).any(|w| (w[0] - w[1]).abs() > 1e-3),
+            "the wave is flat across bands: {a:?}"
+        );
+        // And it must keep moving as the clock moves.
+        let b = synthetic_viz(100.12);
+        assert!(
+            a.iter().zip(&b).any(|(x, y)| (x - y).abs() > 1e-4),
+            "the wave is frozen in time: {a:?}"
+        );
+    }
 }
