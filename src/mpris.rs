@@ -307,13 +307,23 @@ mod linux {
 
         #[zbus(property)]
         fn supported_mime_types(&self) -> Vec<String> {
+            // One entry per extension in track::AUDIO_EXTENSIONS that has a
+            // registered media type, so a desktop does not offer kkmp a file
+            // it would then refuse to scan.
             [
                 "audio/mpeg",
                 "audio/flac",
                 "audio/ogg",
+                "audio/oga",
+                "audio/opus",
                 "audio/mp4",
                 "audio/wav",
                 "audio/aac",
+                "audio/x-ms-wma",
+                "audio/x-aiff",
+                "audio/x-ape",
+                "audio/x-matroska",
+                "audio/webm",
             ]
             .iter()
             .map(|s| (*s).to_string())
