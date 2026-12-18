@@ -237,6 +237,13 @@ pub(crate) fn help_lines() -> Vec<Line<'static>> {
         ("/text", "filter the track list"),
         ("u / d", "move the selected track up / down in the playlist"),
         ("x", "remove the selected track from the playlist"),
+        ("x in Playlists", "delete that playlist (asks to confirm)"),
+        ("w / W", "save the playlist / save it under a new name"),
+        ("I", "add a folder to the playlist"),
+        ("A", "copy the selected track into another playlist"),
+        ("N / R", "new playlist / rename the current one"),
+        ("o", "open a playlist · play a track (like enter)"),
+        ("PageUp / PageDown", "scroll the list"),
         (
             ":add FOLDER",
             "scan a folder recursively and add its audio files",

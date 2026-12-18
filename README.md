@@ -121,13 +121,17 @@ Press `?` in the app at any time for the full overlay.
 | `+` / `-` | volume |
 | `M` | mute |
 | `m` / right-click a track | track menu: remove it, or copy it into another playlist |
-| right-click a playlist | delete that playlist (asks to confirm) |
+| right-click a playlist · `x` on it | delete that playlist (asks to confirm) |
 | `v` | show / hide cover art |
 | `j`/`k`, arrows · `g`/`G` | move selection · top / bottom |
+| `PageUp` / `PageDown` | scroll the list |
 | `1` `2` `3`, `tab` | switch tab |
 | `/text` | filter (`esc` clears) |
 | `u` / `d` · `x` | move / remove the selected track |
-| `enter` | open a playlist · play a track |
+| `w` / `W` | save the playlist · save it under a new name |
+| `I` · `A` | add a folder · copy the selected track into another playlist |
+| `N` · `R` | new playlist · rename the current one |
+| `enter` / `o` | open a playlist · play a track |
 | `q` / `esc` | quit (asks first only about a playlist that has no file yet) |
 | `ctrl-c` | quit immediately |
 
