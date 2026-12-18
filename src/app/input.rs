@@ -100,6 +100,8 @@ impl App {
                 true
             }
             Hit::TrackRow(p) => {
+                // A click on a separator lands on its first track instead.
+                let p = self.snap_to_track(p, true).unwrap_or(p);
                 self.track_state.select(Some(p));
                 if double {
                     self.play_selected();
@@ -615,12 +617,18 @@ impl App {
                 self.now_state.select(Some(next));
             }
             _ => {
-                let len = self.rows.len();
+                let len = self.view.len();
                 if len == 0 {
                     return;
                 }
                 let cur = self.track_state.selected().unwrap_or(0) as i32;
                 let next = (cur + delta).clamp(0, len as i32 - 1) as usize;
+                // Separators are drawn but never selected: step over them, or
+                // stay put when there is no track in that direction.
+                let next = match self.snap_to_track(next, delta >= 0) {
+                    Some(r) => r,
+                    None => cur as usize,
+                };
                 self.track_state.select(Some(next));
             }
         }

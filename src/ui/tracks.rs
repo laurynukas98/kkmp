@@ -63,7 +63,7 @@ pub(crate) fn draw_tracks(f: &mut Frame, app: &mut App, area: Rect, hits: &mut H
     let rows = track_rows(
         app,
         app.visible(),
-        &app.rows,
+        &app.view,
         RowCtx {
             sel: sel_row,
             playing,
@@ -85,7 +85,7 @@ pub(crate) fn draw_tracks(f: &mut Frame, app: &mut App, area: Rect, hits: &mut H
         app.track_state.select(Some(i));
     }
     app.track_offset = st.offset();
-    push_list_rows(area, st.offset(), app.rows.len(), hits, HitRow::Track);
+    push_list_rows(area, st.offset(), app.view.len(), hits, HitRow::Track);
     push_header_hit(area, hits);
 }
 
@@ -242,10 +242,12 @@ pub(crate) fn draw_now_list(f: &mut Frame, app: &mut App, area: Rect, hits: &mut
     }
 
     let idxs: Vec<usize> = (0..app.playlist.len()).collect();
+    // The Now Playing list is the live queue: always flat, never grouped.
+    let view: Vec<ViewRow> = idxs.iter().map(|&i| ViewRow::Track(i)).collect();
     let rows = track_rows(
         app,
         &app.playlist,
-        &idxs,
+        &view,
         RowCtx {
             sel: app.now_state.selected(),
             playing: app.audio.playing_index(),
@@ -400,12 +402,25 @@ pub(crate) struct RowCtx {
 pub(crate) fn track_rows<'a>(
     app: &App,
     pl: &'a Playlist,
-    idxs: &[usize],
+    view: &[ViewRow],
     ctx: RowCtx,
 ) -> Vec<Row<'a>> {
-    idxs.iter()
+    view.iter()
         .enumerate()
-        .map(|(row, &idx)| {
+        .map(|(row, vr)| {
+            // A separator row: one bold label, the rest of the row empty.
+            if let ViewRow::Header(label) = vr {
+                return Row::new(vec![Cell::from(Span::styled(
+                    format!("\u{258d} {label}"),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ))]);
+            }
+            let idx = match vr.track() {
+                Some(i) => i,
+                None => return Row::new(Vec::<Cell>::new()),
+            };
             let t = &pl.tracks[idx];
             let is_playing = ctx.playing == Some(idx);
             let is_sel = ctx.sel == Some(row);

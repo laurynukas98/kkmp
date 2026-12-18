@@ -6,7 +6,7 @@ use std::time::Duration;
 
 mod helpers;
 
-use music_player::app::{App, Mode, Tab};
+use music_player::app::{App, GroupBy, Mode, Tab, ViewRow};
 use music_player::playlist::RepeatMode;
 use music_player::queue::{Queue, Step};
 
@@ -2130,6 +2130,138 @@ fn the_help_overlay_scrolls_instead_of_cutting_off() {
     a.help_offset = 7;
     command(&mut a, "help");
     assert_eq!(a.help_offset, 0, ":help reopens at the top");
+}
+
+/// An app whose tracks carry tags, so grouping has something to group by:
+/// two Alpha tracks, one Beta, one Gamma.
+fn tagged_app(name: &str) -> App {
+    let mut a = app(name, 0);
+    let rows = [
+        ("Beta Two", "Beta", "Album X", "2020"),
+        ("Alpha One", "Alpha", "Album Y", "2021"),
+        ("Alpha Two", "Alpha", "Album Y", "2021"),
+        ("Gamma Three", "Gamma", "Album Z", "2019"),
+    ];
+    for (title, artist, album, year) in rows {
+        let mut t = music_player::track::Track::new(Path::new(&format!("/fake/{title}.mp3")));
+        t.title = Some(title.into());
+        t.artist = Some(artist.into());
+        t.album = Some(album.into());
+        t.year = Some(year.into());
+        a.playlist.add(t);
+        a.queue.note_added();
+    }
+    a.rebuild_rows();
+    a
+}
+
+/// The separator labels of the display list, in order.
+fn headers(a: &App) -> Vec<String> {
+    a.view
+        .iter()
+        .filter_map(|r| match r {
+            ViewRow::Header(s) => Some(s.clone()),
+            ViewRow::Track(_) => None,
+        })
+        .collect()
+}
+
+#[test]
+fn grouping_separates_the_list_by_artist() {
+    let mut a = tagged_app("group-artist");
+    // Off by default: one row per track, no separators.
+    assert_eq!(a.view.len(), 4);
+    assert!(a.view.iter().all(|r| r.track().is_some()));
+
+    a.group_by = GroupBy::Artist;
+    a.rebuild_rows();
+    // Sorted by artist; stable inside a group; one separator per group.
+    assert_eq!(headers(&a), vec!["Alpha", "Beta", "Gamma"]);
+    assert_eq!(a.view.len(), 7, "4 tracks + 3 separators");
+    // The track behind the first row is an Alpha track, whatever its old
+    // position was: grouping is a view, the playlist order is untouched.
+    let first = a.view[1].track().unwrap();
+    assert_eq!(
+        a.visible().tracks[first].display_title(),
+        "Alpha One",
+        "the first group starts with the first track in stable order"
+    );
+}
+
+#[test]
+fn grouping_by_album_and_year_labels_each_group() {
+    let mut a = tagged_app("group-album");
+    a.group_by = GroupBy::Album;
+    a.rebuild_rows();
+    assert_eq!(headers(&a), vec!["Album X", "Album Y", "Album Z"]);
+
+    a.group_by = GroupBy::Year;
+    a.rebuild_rows();
+    assert_eq!(headers(&a), vec!["2019", "2020", "2021"]);
+}
+
+#[test]
+fn selection_steps_over_separators() {
+    let mut a = tagged_app("group-skip");
+    a.group_by = GroupBy::Artist;
+    a.rebuild_rows();
+    // view: [H Alpha, T, T, H Beta, T, H Gamma, T]
+    assert_eq!(
+        a.track_state.selected(),
+        Some(1),
+        "a selection that lands on a separator snaps to its first track"
+    );
+
+    a.on_key(key(KeyCode::Char('j')));
+    assert_eq!(
+        a.track_state.selected(),
+        Some(2),
+        "down stays inside the group"
+    );
+    a.on_key(key(KeyCode::Char('j')));
+    assert_eq!(
+        a.track_state.selected(),
+        Some(4),
+        "down steps over the separator"
+    );
+    a.on_key(key(KeyCode::Char('k')));
+    assert_eq!(a.track_state.selected(), Some(2));
+    a.on_key(key(KeyCode::Char('k')));
+    assert_eq!(a.track_state.selected(), Some(1), "up steps back over it");
+    a.on_key(key(KeyCode::Char('k')));
+    assert_eq!(
+        a.track_state.selected(),
+        Some(1),
+        "the first track is as far up as it goes"
+    );
+}
+
+#[test]
+fn moving_within_a_group_swaps_neighbours_and_follows_the_track() {
+    let mut a = tagged_app("group-move");
+    a.group_by = GroupBy::Artist;
+    a.rebuild_rows();
+    // view: [H Alpha, T(Alpha One), T(Alpha Two), H Beta, T(Beta Two), H Gamma, T(Gamma)]
+    a.track_state.select(Some(1));
+    let moved_title = a.visible().tracks[a.selected_track().unwrap()].display_title();
+    assert_eq!(moved_title, "Alpha One");
+    a.on_key(key(KeyCode::Char('d')));
+    // Alpha Two takes its place; the selection follows Alpha One down to its
+    // new position.
+    let row = a.track_state.selected().unwrap();
+    assert_eq!(row, 2, "the selection moved down with the track");
+    assert_eq!(
+        a.visible().tracks[a.view[row].track().unwrap()].display_title(),
+        "Alpha One"
+    );
+    // From the group's end, moving down does nothing but say so.
+    a.on_key(key(KeyCode::Char('d')));
+    assert_eq!(
+        a.track_state.selected(),
+        Some(row),
+        "stays at the group end"
+    );
+    assert_eq!(a.status, "Already at the end of the group");
 }
 
 #[test]

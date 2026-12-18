@@ -494,7 +494,7 @@ impl App {
                         return;
                     }
                 };
-                match self.rows.get(row).copied() {
+                match self.view.get(row).and_then(|r| r.track()) {
                     Some(index) => (
                         MenuTarget::Track {
                             index,
@@ -546,10 +546,12 @@ impl App {
         }
         match self.hits.at(x, y).map(|(_, h)| h) {
             Some(Hit::TrackRow(row)) => {
+                // A right-click on a separator acts on the track below it.
+                let row = self.snap_to_track(row, true).unwrap_or(row);
                 self.track_state.select(Some(row));
                 // The click carries a *row* of whatever the filter shows, so
                 // translate it before the menu can act on it.
-                let Some(index) = self.rows.get(row).copied() else {
+                let Some(index) = self.view.get(row).and_then(|r| r.track()) else {
                     return true;
                 };
                 self.menu = Some(Menu {
@@ -804,26 +806,57 @@ impl App {
     /// list is the live playlist.
     pub fn move_selected(&mut self, delta: i32, from_now: bool) {
         let live = from_now || !self.browsing();
-        let (idx, from_row, rows_len) = if from_now {
+        // Both branches end with `to`: the position the selected track swaps
+        // with. Now Playing is flat, so plain row arithmetic; the Tracks tab
+        // moves *within the section*: a grouped move stops at the separators
+        // instead of crossing into another group, where the track would
+        // immediately sort back into its own.
+        let (idx, to) = if from_now {
             match self.now_state.selected() {
-                Some(i) if i < self.playlist.len() => (i, i, self.playlist.len()),
+                Some(i) if i < self.playlist.len() => {
+                    let to = (i as i32 + delta).clamp(0, self.playlist.len() as i32 - 1) as usize;
+                    if to == i {
+                        return;
+                    }
+                    (i, to)
+                }
                 _ => return,
             }
         } else {
             let Some(idx) = self.selected_track() else {
                 return;
             };
-            let from_row = match self.row_of(idx) {
-                Some(r) => r,
-                None => return,
+            let Some(from_row) = self.track_state.selected() else {
+                return;
             };
-            (idx, from_row, self.rows.len())
+            // The span of the current group: between the separator above and
+            // the separator below.
+            let start = (0..=from_row)
+                .rev()
+                .find(|r| matches!(self.view[*r], ViewRow::Header(_)))
+                .map(|h| h + 1)
+                .unwrap_or(0);
+            let end = (from_row..self.view.len())
+                .find(|r| matches!(self.view[*r], ViewRow::Header(_)))
+                .unwrap_or(self.view.len());
+            let next = if delta > 0 {
+                (from_row + 1..end).find(|r| self.view[*r].track().is_some())
+            } else {
+                (start..from_row)
+                    .rev()
+                    .find(|r| self.view[*r].track().is_some())
+            };
+            let Some(to_row) = next else {
+                if self.group_by != GroupBy::Off {
+                    self.status = "Already at the end of the group".into();
+                }
+                return;
+            };
+            let Some(to) = self.view[to_row].track() else {
+                return;
+            };
+            (idx, to)
         };
-        let to_row = (from_row as i32 + delta).clamp(0, rows_len as i32 - 1) as usize;
-        if to_row == from_row {
-            return;
-        }
-        let to = if from_now { to_row } else { self.rows[to_row] };
         let target = if live {
             &mut self.playlist
         } else {
@@ -834,10 +867,14 @@ impl App {
             return;
         }
         if from_now {
-            self.now_state.select(Some(to_row));
+            self.now_state.select(Some(to));
         } else {
             self.rebuild_rows();
-            self.track_state.select(Some(to_row));
+            // Follow the moved track rather than the row number: the view may
+            // have placed it somewhere else entirely.
+            if let Some(row) = self.row_of(to) {
+                self.track_state.select(Some(row));
+            }
         }
         if live {
             self.queue.note_swapped(idx, to);

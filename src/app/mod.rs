@@ -163,6 +163,61 @@ impl Default for Cols {
     }
 }
 
+/// What the Tracks tab groups its rows by. Saved in the session like the
+/// column choices, so the view survives a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum GroupBy {
+    #[default]
+    Off,
+    Artist,
+    Album,
+    Year,
+}
+
+impl GroupBy {
+    pub const ALL: [GroupBy; 4] = [GroupBy::Off, GroupBy::Artist, GroupBy::Album, GroupBy::Year];
+
+    /// The word used by `:group` and the menu labels.
+    pub fn label(&self) -> &'static str {
+        match self {
+            GroupBy::Off => "off",
+            GroupBy::Artist => "artist",
+            GroupBy::Album => "album",
+            GroupBy::Year => "year",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<GroupBy> {
+        match word.to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(GroupBy::Off),
+            "artist" => Some(GroupBy::Artist),
+            "album" => Some(GroupBy::Album),
+            "year" => Some(GroupBy::Year),
+            _ => None,
+        }
+    }
+}
+
+/// One row of the Tracks tab's *display* list: either a track (its index in
+/// the visible playlist) or a separator header between groups. Selection,
+/// clicks and scroll offsets all index this list; `App::rows` stays the
+/// filtered track-index list underneath.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewRow {
+    Track(usize),
+    Header(String),
+}
+
+impl ViewRow {
+    /// The track behind this row, if it is one.
+    pub fn track(&self) -> Option<usize> {
+        match self {
+            ViewRow::Track(i) => Some(*i),
+            ViewRow::Header(_) => None,
+        }
+    }
+}
+
 impl Cols {
     pub fn visible(&self, c: Col) -> bool {
         match c {
@@ -259,6 +314,10 @@ pub struct App {
     pub filter: String,
     /// Visible playlist indices for the current filter (row -> playlist index).
     pub rows: Vec<usize>,
+    /// The Tracks tab as drawn: `rows` in display order, with a separator
+    /// header before each group when `group_by` is not Off.
+    pub view: Vec<ViewRow>,
+    pub group_by: GroupBy,
 
     pub repeat: RepeatMode,
     pub volume: f32,
@@ -347,6 +406,8 @@ impl App {
             now_state: ListState::default(),
             filter: String::new(),
             rows: Vec::new(),
+            view: Vec::new(),
+            group_by: GroupBy::default(),
             repeat: RepeatMode::Off,
             volume: 1.0,
             muted_from: None,
@@ -586,12 +647,28 @@ impl App {
     pub fn selected_track(&self) -> Option<usize> {
         self.track_state
             .selected()
-            .and_then(|row| self.rows.get(row))
-            .copied()
+            .and_then(|row| self.view.get(row))
+            .and_then(|r| r.track())
     }
 
     pub fn row_of(&self, track_index: usize) -> Option<usize> {
-        self.rows.iter().position(|&i| i == track_index)
+        self.view
+            .iter()
+            .position(|r| r.track() == Some(track_index))
+    }
+
+    /// The nearest selectable row in `forward`'s direction from `row`:
+    /// separators are drawn but never selected. None when there is no track
+    /// row in that direction (e.g. stepping up past the first group header).
+    pub fn snap_to_track(&self, row: usize, forward: bool) -> Option<usize> {
+        if self.view.get(row).map(|r| r.track().is_some()) == Some(true) {
+            return Some(row);
+        }
+        if forward {
+            (row..self.view.len()).find(|r| self.view[*r].track().is_some())
+        } else {
+            (0..=row).rev().find(|r| self.view[*r].track().is_some())
+        }
     }
 
     pub fn total_duration(&self) -> Duration {
@@ -630,11 +707,63 @@ impl App {
                 .map(|(i, _)| i)
                 .collect()
         };
+        self.rebuild_view();
         let sel = self.track_state.selected().unwrap_or(0);
-        if self.rows.is_empty() {
+        if self.view.is_empty() {
             self.track_state.select(None);
         } else {
-            self.track_state.select(Some(sel.min(self.rows.len() - 1)));
+            // Clamp into the display list, then off any separator row: the
+            // selection must always name a track.
+            let mut row = sel.min(self.view.len() - 1);
+            row = self.snap_to_track(row, true).unwrap_or(row);
+            self.track_state.select(Some(row));
+        }
+    }
+
+    /// Rebuild the display list from `rows`: in display order, with a
+    /// separator header before each group when `group_by` is not Off. Grouping
+    /// sorts the filtered rows by their key; the sort is stable, so tracks
+    /// keep their relative order inside a group.
+    pub fn rebuild_view(&mut self) {
+        let tracks = &self.visible().tracks;
+        let mut order: Vec<usize> = self.rows.clone();
+        if self.group_by != GroupBy::Off {
+            order.sort_by(|a, b| {
+                self.group_key(&tracks[*a])
+                    .to_lowercase()
+                    .cmp(&self.group_key(&tracks[*b]).to_lowercase())
+            });
+        }
+        let mut view = Vec::with_capacity(order.len());
+        let mut last: Option<String> = None;
+        for i in order {
+            if self.group_by != GroupBy::Off {
+                let key = self.group_key(&tracks[i]);
+                if last.as_deref() != Some(key.as_str()) {
+                    view.push(ViewRow::Header(key.clone()));
+                    last = Some(key);
+                }
+            }
+            view.push(ViewRow::Track(i));
+        }
+        self.view = view;
+    }
+
+    /// The grouping key of one track: the value the separator shows.
+    fn group_key(&self, t: &Track) -> String {
+        match self.group_by {
+            GroupBy::Off => String::new(),
+            GroupBy::Artist => t.display_artist(),
+            GroupBy::Album => t
+                .album
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Unknown album".to_string()),
+            GroupBy::Year => t
+                .year
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Unknown year".to_string()),
         }
     }
 
