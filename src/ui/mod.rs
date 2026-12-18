@@ -603,7 +603,7 @@ fn draw_seek_bar(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(gauge, area);
     if focused {
         f.render_widget(
-            Paragraph::new("<- a/d to nudge, left/right for coarse, Home/End to jump ->")
+            Paragraph::new("<- a/d to nudge, up/down for coarse, Home/End to jump ->")
                 .style(Style::default().fg(Color::DarkGray)),
             area,
         );

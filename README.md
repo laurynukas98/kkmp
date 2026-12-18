@@ -116,7 +116,7 @@ Press `?` in the app at any time for the full overlay.
 | `n` / `.` · `p` / `,` | next / previous (restarts the track if >3s in) |
 | `s` | stop playback |
 | `left` / `right`, `b` / `f` | seek ∓ one step |
-| `t` | focus the seek bar (`a`/`d` nudge, `Home`/`End` jump, `Esc` back) |
+| `t` | focus the seek bar (`a`/`d` nudge, `Up`/`Down` coarse, `Home`/`End` jump, `Esc` back) |
 | `S` · `r` | shuffle on/off · cycle repeat off → all → one |
 | `+` / `-` | volume |
 | `M` | mute |

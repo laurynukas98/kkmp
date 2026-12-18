@@ -196,7 +196,7 @@ pub(crate) fn help_lines() -> Vec<Line<'static>> {
         ("left / right, b / f", "seek -+10s"),
         (
             "t",
-            "focus the seek bar, then a/d to nudge, Home/End to jump",
+            "focus the seek bar, then a/d to nudge, up/down for coarse, Home/End to jump",
         ),
         ("S", "toggle shuffle"),
         ("r", "cycle repeat: off -> all -> one"),
