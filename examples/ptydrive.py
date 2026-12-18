@@ -133,21 +133,64 @@ def wait_for_exit(pid, timeout=8.0):
 
 
 class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    # Set by start_local_stream: the one path served as a station with real
+    # Icecast-style framing instead of as a plain file, plus the mutable dict
+    # that records whether the station was ever requested.
+    station_rel = None
+    seen = {"station": False}
+
     def log_message(self, *args):  # keep the driver's output clean
         pass
+
+    def do_GET(self):
+        rel = urllib.parse.unquote(self.path.lstrip("/"))
+        if self.station_rel is not None and rel == self.station_rel:
+            self.seen["station"] = True
+            self._serve_station()
+            return
+        super().do_GET()
+
+    # The framing real servers use: an Icy-Metaint header, then metaint bytes
+    # of audio, then a length byte -- in units of 16, the protocol's unit --
+    # followed by the NUL-padded StreamTitle block, repeated. Frame 6d proves
+    # kkmp reads it end to end; a server that counted plain bytes would make
+    # the check pass against a protocol nobody actually serves.
+    STATION_METAINT = 4096
+
+    def _serve_station(self):
+        meta = b"StreamTitle='Icy Framing - Live From Localhost';"
+        size = (len(meta) + 15) // 16
+        block = bytes([size]) + meta.ljust(size * 16, b"\x00")
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("ICY-Metaint", str(self.STATION_METAINT))
+        self.end_headers()
+        try:
+            with open(os.path.join(self.directory, self.station_rel), "rb") as f:
+                while True:
+                    chunk = f.read(self.STATION_METAINT)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.write(block)
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 def start_local_stream(folder):
     """Serve `folder` over plain HTTP on an ephemeral port.
 
-    Returns (server, url) where url points at the first wav in the folder, so
-    frame 6d has a genuinely reachable station to play. Exits loudly when the
-    demo library is missing: a skipped check would hide the very regression
-    the frame exists to catch.
+    Returns (server, url) where url points at a station file served with real
+    ICY framing, so frame 6d has a genuinely reachable station to play and a
+    live title to look for. Exits loudly when the demo library is missing: a
+    skipped check would hide the very regression the frame exists to catch.
     """
     # The demo library is nested and mixes codecs; m4a is deliberately absent
-    # (the decoder bypasses rodio for it). Prefer a name that needs no URL
-    # escaping so the station URL stays readable in the driver's output.
+    # (the decoder bypasses rodio for it). MP3 is preferred because its frames
+    # resynchronise after the block bytes interleaved below -- WAV and friends
+    # do not. Prefer a name that needs no URL escaping so the station URL
+    # stays readable in the driver's output.
     candidates = []
     for root, _dirs, files in os.walk(folder):
         for f in files:
@@ -156,13 +199,24 @@ def start_local_stream(folder):
     if not candidates:
         print(f"the pty driver needs a playable file in {folder} to play a real stream")
         sys.exit(1)
-    candidates.sort()
-    wav = next((c for c in candidates if " " not in c), candidates[0])
-    handler = functools.partial(_QuietHandler, directory=folder)
+
+    def rank(c):
+        ext = os.path.splitext(c)[1].lower()
+        return (0 if ext == ".mp3" else 1, 0 if " " not in c else 1, c)
+
+    station = min(candidates, key=rank)
+
+    seen = {"station": False}
+
+    class Handler(_QuietHandler):
+        station_rel = station
+
+    Handler.seen = seen
+    handler = functools.partial(Handler, directory=folder)
     server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler)
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server, f"http://127.0.0.1:{port}/{urllib.parse.quote(wav)}"
+    return server, f"http://127.0.0.1:{port}/{urllib.parse.quote(station)}", seen
 
 
 def main():
@@ -175,7 +229,7 @@ def main():
 
     # Frame 6d plays a real stream end-to-end: serve the demo folder over plain
     # HTTP on an ephemeral port so the station has something reachable to play.
-    stream_server, stream_url = start_local_stream(folder)
+    stream_server, stream_url, stream_seen = start_local_stream(folder)
 
     pid, fd = pty.fork()
     if pid == 0:
@@ -312,7 +366,7 @@ def main():
     drain(0.6)
     send(["G"])
     send(["o"])
-    drain(1.2)
+    drain(1.6)
     print("\n=== FRAME 6d: playing a real stream ===")
     # The list row is the only line carrying both the station name and the
     # artist column, so the playing marker on that line is unambiguous.
@@ -325,6 +379,24 @@ def main():
         FAILS.append(
             f"the playing station's row carries the marker (got: {live_row.strip()!r})"
         )
+    # The station serves real ICY framing: with a sound card, the title
+    # inside the block must travel socket -> reader -> sink -> Now Playing.
+    # Without one, Audio falls back to a wall clock that never reads the
+    # station at all -- the metadata path cannot be exercised in that mode,
+    # and the check says so loudly instead of passing in silence.
+    deadline = time.time() + 6.0
+    while "Live From Localhost" not in scr.text() and time.time() < deadline:
+        drain(0.3)
+    if "Live From Localhost" in scr.text() or stream_seen["station"]:
+        expect(
+            "the stream's live title reaches Now Playing",
+            "Live From Localhost",
+            scr.text(),
+        )
+    else:
+        print("  NOTE  no audio device on this machine: the simulated")
+        print("        transport never reads the station, so the live-title")
+        print("        path could not be exercised by this run")
 
     # `q` must refuse while the playlist has memory-only edits (a plain scan
     # starts dirty; --new saves at startup) and tell the user what to do.

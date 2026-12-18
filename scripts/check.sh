@@ -65,10 +65,14 @@ if [ "$WITH_PTY" = 1 ]; then
   # the driver asserts a fresh startup scan: every run starts empty.
   KKMP_CFG="${KKMP_CFG:-/tmp/kkmp-pty-check}"
   rm -rf "$KKMP_CFG"
+  # The pty phase verifies the real environment, so it does not inherit the
+  # test suite's forced-silent mode: with a sound card the stream frame can
+  # prove the whole metadata path, and without one kkmp falls back to its
+  # simulated transport and the driver says so loudly.
   KKMP_BIN="$PWD/target/release/kkmp" \
   KKMP_FOLDER="$demo" \
   KKMP_CFG="$KKMP_CFG" \
-    python3 -u examples/ptydrive.py
+    env -u KKMP_NO_AUDIO python3 -u examples/ptydrive.py
 fi
 
 echo "== all checks passed =="
