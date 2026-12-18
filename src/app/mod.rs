@@ -394,16 +394,18 @@ impl App {
             return;
         }
         self.cancel_probe();
+        // Workers read a snapshot of the tracks; indices address it. The queue
+        // keeps the same snapshot so results are only applied while their
+        // index still addresses the same file.
+        let tracks = Arc::new(self.visible().tracks.clone());
         self.probe_queue = Some(ProbeQueue {
             cursor: 0,
             total,
             updated: 0,
             start: std::time::Instant::now(),
             to_browse: self.browsing(),
+            snapshot: tracks.clone(),
         });
-        // Workers read a snapshot of the tracks; indices address it - and, as
-        // long as nothing is removed mid-pass, the live playlist.
-        let tracks = Arc::new(self.visible().tracks.clone());
         // Cue-sheet pseudo-tracks of one image share an entry: probing the
         // image once serves them all, instead of decompressing it per track.
         let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -472,9 +474,21 @@ impl App {
                 match p.rx.try_recv() {
                     Ok(ProbeMsg::Hit(i, info)) => {
                         q.cursor += 1;
-                        if let Some(t) = self.visible_mut().tracks.get_mut(i) {
-                            if scanner::apply_probe_info(t, &info) {
-                                q.updated += 1;
+                        // The workers index the snapshot taken when the pass
+                        // started; apply only while that index still points
+                        // at the same file.
+                        let same_file = q
+                            .snapshot
+                            .get(i)
+                            .zip(self.visible().tracks.get(i))
+                            .is_some_and(|(was, now)| {
+                                was.path == now.path && was.entry == now.entry
+                            });
+                        if same_file {
+                            if let Some(t) = self.visible_mut().tracks.get_mut(i) {
+                                if scanner::apply_probe_info(t, &info) {
+                                    q.updated += 1;
+                                }
                             }
                         }
                     }
@@ -804,6 +818,10 @@ pub struct ProbeQueue {
     pub start: std::time::Instant,
     /// The pass belongs to a browsed copy rather than the live playlist.
     pub to_browse: bool,
+    /// The track snapshot the workers read. A result is applied only while
+    /// its index still addresses the same file, so a removal or a sort
+    /// during the pass cannot land tags on an unrelated track.
+    pub snapshot: std::sync::Arc<Vec<Track>>,
 }
 
 fn trim_status(s: &str) -> &str {

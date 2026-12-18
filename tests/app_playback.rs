@@ -1520,6 +1520,48 @@ fn threaded_probe_pass_fills_metadata() {
 }
 
 #[test]
+fn a_removal_mid_probe_never_lands_tags_on_another_track() {
+    let dir = fixture("probe-midpass");
+    for i in 0..40 {
+        helpers::write_wav(&dir.join(format!("t{i}.wav")), 0.5);
+    }
+    let mut a = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        1,
+        true,
+        3,
+        10,
+    );
+    a.add_folder(&dir);
+    // Yank a track before any result is read: every index after it shifts by
+    // one, so the in-flight results now point at different files.
+    a.remove_track(5, true);
+    for _ in 0..2000 {
+        a.tick();
+        if !a.probe_running() {
+            break;
+        }
+    }
+    assert!(!a.probe_running(), "the metadata pass must finish");
+    // Only the results whose index still addresses the same file may land:
+    // the five before the removal keep theirs, everything after it is
+    // dropped rather than written onto an unrelated track.
+    for (i, t) in a.playlist.tracks.iter().enumerate() {
+        if i < 5 {
+            assert!(
+                t.duration_ms.is_some(),
+                "track {i} kept the result meant for it"
+            );
+        } else {
+            assert_eq!(
+                t.duration_ms, None,
+                "track {i} must not inherit another file's metadata"
+            );
+        }
+    }
+}
+
+#[test]
 fn adding_a_cue_folder_lists_the_sheet_tracks() {
     let dir = fixture("cue-folder");
     helpers::write_wav(&dir.join("img.wav"), 4.0);

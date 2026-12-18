@@ -438,6 +438,7 @@ fn loading_overlay_shows_metadata_progress() {
         updated: 1,
         start: std::time::Instant::now(),
         to_browse: false,
+        snapshot: std::sync::Arc::new(vec![]),
     });
     let buf = render(&mut a, 80, 24);
     assert!(buf.contains("Reading titles & tags… 3/10"));
