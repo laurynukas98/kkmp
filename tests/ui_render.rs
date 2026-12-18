@@ -213,6 +213,49 @@ fn a_narrow_terminal_does_not_panic_or_garble() {
 }
 
 #[test]
+fn a_narrow_terminal_keeps_the_header_state_that_fits() {
+    // The tab titles alone take 28 columns. Beside them only the repeat
+    // state fits at phone-ish widths, and repeat is the part worth keeping:
+    // volume also appears in the now playing box, repeat appears nowhere
+    // else. Below ~40 columns nothing fits and the state yields entirely.
+    let mut a = populated("narrow-header");
+    a.set_repeat(music_player::playlist::RepeatMode::All);
+
+    // The footer names the same keys, so every assertion is scoped to the
+    // header line itself.
+    let s = render(&mut a, 44, 12);
+    let head = &s.lines[0];
+    assert!(
+        head.contains("repeat all"),
+        "the repeat state should survive at 44 columns:\n{}",
+        s.dump()
+    );
+    assert!(
+        !head.contains("shuffle") && !head.contains("vol"),
+        "only the most valuable part fits beside the tabs:\n{}",
+        s.dump()
+    );
+
+    let s = render(&mut a, 36, 12);
+    assert!(
+        !s.lines[0].contains("repeat"),
+        "nothing fits beside the tabs at 36 columns:\n{}",
+        s.dump()
+    );
+
+    // Wide enough for everything, in the usual order.
+    let s = render(&mut a, 100, 24);
+    let head = &s.lines[0];
+    let sh = head.find("shuffle").unwrap_or(usize::MAX);
+    let rp = head.find("repeat").unwrap_or(usize::MAX);
+    let vo = head.find("vol").unwrap_or(usize::MAX);
+    assert!(
+        sh < rp && rp < vo && vo != usize::MAX,
+        "the wide header keeps all three parts in order:\n{head}"
+    );
+}
+
+#[test]
 fn filter_narrows_the_list_without_losing_the_status_count() {
     let mut a = populated("filter");
     a.filter = "beta".into();

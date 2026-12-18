@@ -242,10 +242,24 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
 
     // Tabs on the left, playback state on the right. Splitting the row keeps the
     // two from drawing over each other in a narrow terminal.
-    let (sh, rp, vo) = playback_state(app);
-    let state = format!("{sh}  {rp}  {vo}");
+    let all_parts = {
+        let (sh, rp, vo) = playback_state(app);
+        [(sh, Hit::Shuffle), (rp, Hit::Repeat), (vo, Hit::Vol)]
+    };
+    let state = all_parts
+        .iter()
+        .map(|(s, _)| s.as_str())
+        .collect::<Vec<_>>()
+        .join("  ");
     let want = (state.chars().count() + 2) as u16;
-    let (left, right) = if area.width > want + 12 {
+    // The tab titles need their full width to stay readable, so the narrow
+    // fallback packs state parts beside them instead of truncating either.
+    let tab_w: u16 = Tab::ALL
+        .iter()
+        .map(|t| t.title().chars().count() as u16)
+        .sum::<u16>()
+        + Tab::ALL.len().saturating_sub(1) as u16;
+    let (left, right, parts) = if area.width > want + 12 {
         let w = area.width - want;
         (
             Rect { width: w, ..area },
@@ -254,9 +268,46 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
                 width: want,
                 ..area
             },
+            all_parts.to_vec(),
         )
     } else {
-        (area, Rect::default())
+        // Narrow: the tabs keep their full width and as many state parts as
+        // fit join them at the right edge, most valuable first - volume also
+        // appears in the now playing box, while repeat and shuffle appear
+        // nowhere else. Kept parts go back to their usual order. The tab
+        // titles carry their own padding, so no extra gap is added.
+        let mut by_value = all_parts.to_vec();
+        by_value.sort_by_key(|(_, h)| match h {
+            Hit::Repeat => 0,
+            Hit::Shuffle => 1,
+            Hit::Vol => 2,
+            _ => 3,
+        });
+        let mut kept: Vec<(String, Hit)> = Vec::new();
+        let mut used = tab_w;
+        for (s, hit) in by_value {
+            let gap = if kept.is_empty() { 0 } else { 2 };
+            if used + gap + s.chars().count() as u16 <= area.width {
+                used += gap + s.chars().count() as u16;
+                kept.push((s, hit));
+            }
+        }
+        kept.sort_by_key(|(_, h)| {
+            [Hit::Shuffle, Hit::Repeat, Hit::Vol]
+                .iter()
+                .position(|c| c == h)
+                .unwrap_or(3)
+        });
+        let right = if kept.is_empty() {
+            Rect::default()
+        } else {
+            Rect {
+                x: area.x + tab_w,
+                width: area.width - tab_w,
+                ..area
+            }
+        };
+        (area, right, kept)
     };
 
     // Hit rects for the tab titles: laid out left to right separated by the
@@ -313,39 +364,23 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
 
     if right.width > 0 {
         // Right-aligned: the text ends at the rect's right edge, so its start
-        // (and the click rects for the two toggles) are computable here.
-        let len = state.chars().count() as u16;
-        let x0 = right.x + right.width - len;
-        let sh_w = sh.chars().count() as u16;
-        let rp_w = rp.chars().count() as u16;
-        hits.push(
-            Rect {
-                x: x0,
-                y: area.y,
-                width: sh_w,
-                height: 1,
-            },
-            Hit::Shuffle,
-        );
-        hits.push(
-            Rect {
-                x: x0 + sh_w + 2,
-                y: area.y,
-                width: rp_w,
-                height: 1,
-            },
-            Hit::Repeat,
-        );
-        let vo_w = vo.chars().count() as u16;
-        hits.push(
-            Rect {
-                x: x0 + sh_w + 2 + rp_w + 2,
-                y: area.y,
-                width: vo_w,
-                height: 1,
-            },
-            Hit::Vol,
-        );
+        // (and the click rects) are computable here.
+        let width_of = |s: &str| s.chars().count() as u16;
+        let len: u16 = parts.iter().map(|(s, _)| width_of(s)).sum::<u16>()
+            + 2 * parts.len().saturating_sub(1) as u16;
+        let mut x = right.x + right.width - len;
+        for (s, hit) in &parts {
+            hits.push(
+                Rect {
+                    x,
+                    y: area.y,
+                    width: width_of(s),
+                    height: 1,
+                },
+                *hit,
+            );
+            x += width_of(s) + 2;
+        }
         let hov = |h: Hit| app.hover == Some(h);
         let part = |s: &str, hovered: bool| {
             let mut style = Style::default().fg(Color::Cyan);
@@ -354,13 +389,14 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
             }
             Span::styled(s.to_string(), style)
         };
-        let line = Line::from(vec![
-            part(&sh, hov(Hit::Shuffle)),
-            Span::raw("  "),
-            part(&rp, hov(Hit::Repeat)),
-            Span::raw("  "),
-            part(&vo, hov(Hit::Vol)),
-        ]);
+        let mut spans: Vec<Span> = Vec::new();
+        for (i, (s, hit)) in parts.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw("  "));
+            }
+            spans.push(part(s, hov(*hit)));
+        }
+        let line = Line::from(spans);
         f.render_widget(
             Paragraph::new(line).alignment(ratatui::layout::Alignment::Right),
             right,
