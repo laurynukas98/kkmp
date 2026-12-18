@@ -12,6 +12,7 @@ use symphonia::core::meta::{MetadataOptions, StandardTagKey};
 use symphonia::core::probe::Hint;
 
 use crate::archive;
+use crate::m3u;
 use crate::track::{is_audio_file, Track};
 
 /// Recursively collect audio files under `root`, sorted by path.
@@ -20,6 +21,12 @@ pub fn scan_dir(root: &Path, max_depth: usize) -> Vec<Track> {
     if root.is_file() {
         if is_audio_file(root) {
             out.push(Track::new(root.to_path_buf()));
+        } else if m3u::is_playlist(root) {
+            // A radio list handed straight to the scanner: every entry is a
+            // track, paths resolved against the list's own directory.
+            if let Ok(entries) = m3u::read_file(root) {
+                out.extend(m3u::to_tracks(&entries, root.parent()));
+            }
         } else if archive::is_archive(root) {
             if let Ok(inner) = archive::list_audio_entries(root) {
                 for e in inner {
@@ -184,6 +191,13 @@ fn walk(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<Track>) {
                 t.file_size = Some(m.len());
             }
             out.push(t);
+        } else if m3u::is_playlist(&path) {
+            // A radio list inside the scanned folder: its entries become
+            // tracks of their own, relative paths against the list's
+            // directory.
+            if let Ok(entries) = m3u::read_file(&path) {
+                out.extend(m3u::to_tracks(&entries, path.parent()));
+            }
         } else if archive::is_archive(&path) {
             // Audio inside the archive becomes tracks of their own; the
             // archive itself is never touched beyond listing it.
@@ -524,6 +538,42 @@ FILE \"img.wav\" WAVE
   TITLE \"Two\"
   INDEX 01 00:02:00
 ";
+
+    /// A radio list inside the scanned folder contributes its entries: URLs
+    /// become stream tracks, relative paths resolve against the list.
+    #[test]
+    fn scan_picks_up_m3u_lists_inside_the_folder() {
+        let dir = std::env::temp_dir().join(format!("kkmp_m3u_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("song.wav"), b"x").unwrap();
+        std::fs::write(
+            dir.join("radio.m3u"),
+            "#EXTM3U\n#EXTINF:0,Named\nhttp://a/1\nsub/tone.wav\n",
+        )
+        .unwrap();
+        let tracks = scan_dir(&dir, 2);
+        let stream = tracks
+            .iter()
+            .find(|t| t.is_stream())
+            .expect("the station is a track of its own");
+        assert_eq!(stream.display_title(), "Named");
+        let local = tracks
+            .iter()
+            .find(|t| t.path.ends_with("sub/tone.wav"))
+            .expect("the local entry is a track too");
+        assert_eq!(
+            local.path,
+            dir.join("sub/tone.wav"),
+            "relative targets resolve against the list's directory"
+        );
+        assert_eq!(
+            tracks.len(),
+            3,
+            "song.wav plus the list's two entries; the list file itself is not a track"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A symlink to an audio file is a track; a symlink to a directory is
     /// still skipped (the cycle guard).

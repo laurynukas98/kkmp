@@ -236,6 +236,12 @@ impl App {
     /// The one place a seek happens: move the sink, tell the user, and bump
     /// the counter MPRIS watchers turn into a `Seeked` signal.
     pub(crate) fn seek_to(&mut self, t: Duration) {
+        // A live stream has no position to seek to: say so rather than
+        // pretend the gesture landed somewhere.
+        if self.current_track().is_some_and(|t| t.is_stream()) {
+            self.status = "Live radio cannot be seeked".into();
+            return;
+        }
         self.audio.seek(t);
         self.mpris_seeks += 1;
         self.status = format!("Seek {}", fmt_time(t));

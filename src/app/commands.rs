@@ -8,6 +8,7 @@ pub enum AppCommand {
     Quit { force: bool },
     Add(String),
     AddFile(String),
+    AddUrl(String, Option<String>),
     Save(Option<String>),
     SaveAs(String),
     New(String),
@@ -60,8 +61,31 @@ pub fn parse_command(line: &str, current_filter: &str) -> std::result::Result<Ap
         "quit" | "exit" | "q" => AppCommand::Quit {
             force: rest.contains("--force") || rest.contains("-f"),
         },
-        "add" => AppCommand::Add(arg()?.to_string()),
+        "add" => {
+            let target = arg()?.to_string();
+            // A URL given to :add is a station, not a folder to scan.
+            if target.to_ascii_lowercase().starts_with("http://") {
+                AppCommand::AddUrl(target, None)
+            } else {
+                AppCommand::Add(target)
+            }
+        }
         "add-file" | "addfile" => AppCommand::AddFile(arg()?.to_string()),
+        "add-url" | "addurl" | "radio" => {
+            // `:add-url URL [NAME]` — everything after the URL is the name
+            // the playlist entry keeps, however the stream describes itself.
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let url = parts
+                .next()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(":add-url needs a URL")?;
+            let name = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            AppCommand::AddUrl(url.to_string(), name)
+        }
         "save" => {
             // `:save --as NAME` saves under a new name, which is what keeps two
             // playlists with the same title from clobbering each other.
@@ -258,6 +282,48 @@ mod command_tests {
         assert_eq!(cmd(":pause"), Ok(AppCommand::Pause));
         assert_eq!(cmd(":quit"), Ok(AppCommand::Quit { force: false }));
         assert_eq!(cmd(":quit --force"), Ok(AppCommand::Quit { force: true }));
+    }
+
+    #[test]
+    fn add_url_takes_a_url_and_keeps_its_name() {
+        assert_eq!(
+            cmd(":add-url http://a/b My Station"),
+            Ok(AppCommand::AddUrl(
+                "http://a/b".to_string(),
+                Some("My Station".to_string())
+            ))
+        );
+        assert_eq!(
+            cmd(":add-url http://a/b"),
+            Ok(AppCommand::AddUrl("http://a/b".to_string(), None))
+        );
+        // :radio is the same gesture under a name that says what it is.
+        assert_eq!(
+            cmd(":radio http://a/b"),
+            Ok(AppCommand::AddUrl("http://a/b".to_string(), None))
+        );
+        // A URL given to :add is a station, not a folder to scan.
+        assert_eq!(
+            cmd(":add http://a/b"),
+            Ok(AppCommand::AddUrl("http://a/b".to_string(), None))
+        );
+        assert_eq!(
+            cmd(":add ~/Music"),
+            Ok(AppCommand::Add("~/Music".to_string()))
+        );
+        // Without a URL the command asks for one.
+        assert!(cmd(":add-url").is_err());
+    }
+
+    #[test]
+    fn group_command_takes_a_mode() {
+        use crate::app::GroupBy;
+        assert_eq!(cmd(":group artist"), Ok(AppCommand::Group(GroupBy::Artist)));
+        assert_eq!(cmd(":group OFF"), Ok(AppCommand::Group(GroupBy::Off)));
+        assert!(cmd(":group genre")
+            .unwrap_err()
+            .contains("off|artist|album|year"));
+        assert!(cmd(":group").is_err(), "a bare :group needs its argument");
     }
 
     #[test]

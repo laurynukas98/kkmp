@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::archive;
 use crate::audio::{Audio, Event, VIZ_BANDS};
 use crate::cover::Cover;
+use crate::m3u;
 use crate::playlist::{Playlist, RepeatMode};
 use crate::queue::{Queue, Step};
 use crate::scanner::{self, suggest_playlist_name};

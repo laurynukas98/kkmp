@@ -70,6 +70,46 @@ pub fn read_file(path: &std::path::Path) -> Result<Vec<M3uEntry>, String> {
     Ok(parse(&String::from_utf8_lossy(&bytes)))
 }
 
+use std::path::Path;
+
+/// Turn parsed entries into tracks. A URL entry becomes a stream track named
+/// after its `#EXTINF` name, or its host when the list gave none; a path
+/// entry resolves against `base` - the playlist file's own directory - when
+/// it is relative, and is used as written when it is absolute.
+pub fn to_tracks(entries: &[M3uEntry], base: Option<&Path>) -> Vec<crate::track::Track> {
+    use crate::track::Track;
+    entries
+        .iter()
+        .map(|e| {
+            if crate::stream::is_stream(Path::new(&e.target)) {
+                let mut t = Track::new(&e.target);
+                t.title = Some(
+                    e.name
+                        .clone()
+                        .unwrap_or_else(|| host_of(&e.target).unwrap_or_else(|| "radio".into())),
+                );
+                t
+            } else {
+                let target = Path::new(&e.target);
+                let resolved = if target.is_absolute() {
+                    target.to_path_buf()
+                } else {
+                    base.map(|b| b.join(target))
+                        .unwrap_or_else(|| target.to_path_buf())
+                };
+                let mut t = Track::new(resolved);
+                t.title = e.name.clone();
+                t
+            }
+        })
+        .collect()
+}
+
+/// The host part of a stream URL, for naming a station the list left bare.
+fn host_of(url: &str) -> Option<String> {
+    crate::stream::parse_http_url(url).ok().map(|p| p.host)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

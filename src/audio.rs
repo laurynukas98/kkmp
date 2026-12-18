@@ -77,6 +77,9 @@ struct Shared {
     audio_dead: AtomicBool,
     volume_permille: AtomicU64,
     audio_error: Mutex<Option<String>>,
+    /// What a live stream most recently said it is playing. Cleared whenever
+    /// a new track loads, so a file never inherits the last station's title.
+    radio_meta: Arc<Mutex<Option<crate::stream::RadioMeta>>>,
     /// Latest spectrum for the header equalizer, published by the playback
     /// thread and read once per UI frame. An Arc so the sample tap on the
     /// playback thread can hold a handle.
@@ -680,6 +683,12 @@ impl Audio {
         lock(&self.shared.audio_error).clone()
     }
 
+    /// What the live stream currently says is playing, if it has said
+    /// anything yet. None for files and for stations still connecting.
+    pub fn radio_meta(&self) -> Option<crate::stream::RadioMeta> {
+        lock(&self.shared.radio_meta).clone()
+    }
+
     pub fn audio_dead(&self) -> bool {
         self.shared.audio_dead.load(Ordering::SeqCst)
     }
@@ -785,10 +794,13 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
             }
             Phase::Load(track) => {
                 let TrackRef { path, entry, span } = track;
+                // A new track replaces whatever the last stream said it was
+                // playing; files simply leave the slot empty.
+                *lock(&shared.radio_meta) = None;
                 // From here until the source is appended the track is loading:
                 // a solid 7z entry can take seconds to decompress.
                 shared.loading.store(true, Ordering::SeqCst);
-                match open_decoder(&path, entry.as_deref()) {
+                match open_decoder(&path, entry.as_deref(), &shared) {
                     Some(dec) => {
                         current = Some(TrackRef { path, entry, span });
                         // Pause *before* appending, not after: a fresh rodio
@@ -948,8 +960,17 @@ fn handle_cmd(
 /// panic and the misdetection; anything that cannot be opened comes back as
 /// `None`, which `Phase::Load` turns into `Event::DecodeFailed` so the user
 /// sees a message and the rest of the playlist still plays.
-fn open_decoder(path: &Path, entry: Option<&str>) -> Option<crate::decode::FileSource> {
+fn open_decoder(
+    path: &Path,
+    entry: Option<&str>,
+    shared: &Arc<Shared>,
+) -> Option<crate::decode::FileSource> {
     match entry {
+        // A stream URL: connect, strip the metadata blocks out of the byte
+        // flow, and hand the audio bytes to the same demuxer files use.
+        None if crate::stream::is_stream(path) => {
+            crate::stream::file_source(&path.to_string_lossy(), shared.radio_meta.clone()).ok()
+        }
         None => crate::decode::FileSource::open(path).ok(),
         Some(entry) => {
             // Streamed straight out of the archive - nothing touches the disk

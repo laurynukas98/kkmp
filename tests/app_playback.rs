@@ -2328,6 +2328,65 @@ fn the_header_menu_offers_the_grouping_choices() {
 }
 
 #[test]
+fn add_url_keeps_the_station_name_it_was_given() {
+    let mut a = app("radio-add", 0);
+    command(&mut a, "add-url http://radio.example/live My Station");
+    assert_eq!(a.playlist.len(), 1);
+    let t = &a.playlist.tracks[0];
+    assert!(t.is_stream());
+    assert_eq!(
+        t.display_title(),
+        "My Station",
+        "the playlist entry keeps its fixed name"
+    );
+    assert_eq!(t.display_format(), "radio");
+    assert_eq!(a.status, "Added My Station (radio)");
+
+    // The same URL twice is one station, not two - and the first name stands.
+    command(&mut a, "add-url http://radio.example/live Other Name");
+    assert_eq!(a.playlist.len(), 1);
+    assert_eq!(a.playlist.tracks[0].display_title(), "My Station");
+
+    // No name given: the host becomes it.
+    command(&mut a, "add-url http://other.example/x");
+    assert_eq!(a.playlist.len(), 2);
+    assert_eq!(a.playlist.tracks[1].display_title(), "other.example");
+
+    // Anything but plain http is refused with a reason, and changes nothing.
+    command(&mut a, "add-url https://secure.example/x");
+    assert!(
+        a.error.as_deref().unwrap().contains("https"),
+        "the refusal must name TLS: {:?}",
+        a.error
+    );
+    assert_eq!(a.playlist.len(), 2);
+}
+
+#[test]
+fn add_file_loads_an_m3u_resolving_paths_against_the_list() {
+    let dir = fixture("m3u-add");
+    std::fs::create_dir_all(dir.join("local")).unwrap();
+    helpers::write_wav(&dir.join("local/tone.wav"), 1.0);
+    std::fs::write(
+        dir.join("radio.m3u"),
+        "#EXTM3U\n#EXTINF:0,Named Station\nhttp://a/1\nlocal/tone.wav\n",
+    )
+    .unwrap();
+
+    let mut a = app_in(&dir, 0);
+    a.add_file(&dir.join("radio.m3u"));
+    assert_eq!(a.playlist.len(), 2);
+    assert!(a.playlist.tracks[0].is_stream());
+    assert_eq!(a.playlist.tracks[0].display_title(), "Named Station");
+    assert_eq!(
+        a.playlist.tracks[1].path,
+        dir.join("local/tone.wav"),
+        "a relative target resolves against the list's own directory"
+    );
+    assert_eq!(a.playlist.tracks[1].display_title(), "tone");
+}
+
+#[test]
 fn the_menu_key_opens_the_delete_menu_on_the_playlists_tab() {
     // `m` used to be a no-op there; the same key now reaches the same menu.
     let mut a = two_playlists("playlist-menu-key");

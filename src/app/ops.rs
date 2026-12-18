@@ -387,8 +387,17 @@ impl App {
             self.status
                 .push_str(" | type :save <name> or :save-as <name> to name this playlist");
         }
-        // An archive contributes its audio entries, one track each.
-        let tracks: Vec<Track> = if archive::is_archive(&path) {
+        // An M3U file contributes its entries: stream URLs become radio
+        // tracks, paths resolve against the file's own directory.
+        let tracks: Vec<Track> = if m3u::is_playlist(&path) {
+            match m3u::read_file(&path) {
+                Ok(entries) => m3u::to_tracks(&entries, path.parent()),
+                Err(e) => {
+                    self.error = Some(format!("cannot read playlist: {e}"));
+                    return;
+                }
+            }
+        } else if archive::is_archive(&path) {
             match archive::list_audio_entries(&path) {
                 Ok(entries) => entries
                     .into_iter()
@@ -425,6 +434,38 @@ impl App {
             self.status = format!("Added {added} track(s) from {}", path.display());
         } else {
             self.status = format!("Already in playlist: {}", path.display());
+        }
+    }
+
+    /// Add an internet radio station by URL. The playlist entry keeps the
+    /// given name (or the station's host) for good: what the stream says it
+    /// is playing belongs to Now Playing, never to the list.
+    pub fn add_url(&mut self, url: &str, name: Option<String>) {
+        // parse_http_url validates and doubles as the source of the default
+        // name, so a bad URL is reported once, here.
+        let parsed = match crate::stream::parse_http_url(url) {
+            Ok(p) => p,
+            Err(e) => {
+                self.error = Some(e);
+                return;
+            }
+        };
+        let name = name.unwrap_or_else(|| parsed.host.clone());
+        if self.active.is_empty() {
+            self.status
+                .push_str(" | type :save <name> or :save-as <name> to name this playlist");
+        }
+        let mut t = Track::new(url);
+        t.title = Some(name.clone());
+        if self.visible_mut().add(t) {
+            if !self.browsing() {
+                self.queue.note_added();
+            }
+            self.persist_current();
+            self.rebuild_rows();
+            self.status = format!("Added {name} (radio)");
+        } else {
+            self.status = format!("Already in playlist: {name}");
         }
     }
 

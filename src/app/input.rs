@@ -724,6 +724,7 @@ impl App {
             }
             AppCommand::Add(path) => self.add_folder(Path::new(&path)),
             AppCommand::AddFile(path) => self.add_file(Path::new(&path)),
+            AppCommand::AddUrl(url, name) => self.add_url(&url, name),
             AppCommand::Save(as_name) => self.save_playlist(as_name.as_deref()),
             AppCommand::SaveAs(name) => self.create_from_current(&name),
             AppCommand::New(name) => self.create_playlist(&name),
