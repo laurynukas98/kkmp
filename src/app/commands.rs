@@ -344,10 +344,26 @@ mod command_tests {
         match crate::cli::parse(&mut argv.into_iter()).unwrap() {
             Command::Run(o) => {
                 assert!(o.shuffle);
-                assert_eq!(o.repeat, Repeat::One);
-                assert!((o.volume - 0.5).abs() < 1e-6);
+                assert_eq!(o.repeat, Some(Repeat::One));
+                assert!((o.volume.unwrap() - 0.5).abs() < 1e-6);
                 assert_eq!(o.source.unwrap().to_str().unwrap(), "some/folder");
                 assert!(o.probe, "metadata is read unless --no-probe is given");
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_flags_absent_stay_absent() {
+        use crate::cli::Command;
+        // Volume, repeat and the seed must be told apart from their defaults:
+        // a restored session keeps its own values when the flags are missing.
+        let argv = ["some/folder"].iter().map(|s| s.to_string());
+        match crate::cli::parse(&mut argv.into_iter()).unwrap() {
+            Command::Run(o) => {
+                assert_eq!(o.volume, None);
+                assert_eq!(o.repeat, None);
+                assert_eq!(o.shuffle_seed, 0);
             }
             other => panic!("expected Run, got {other:?}"),
         }

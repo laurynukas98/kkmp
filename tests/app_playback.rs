@@ -997,7 +997,7 @@ fn session_roundtrip_resumes_the_same_track_and_modes() {
         10,
     );
     let loaded = music_player::session::load(&session_path).expect("session saved");
-    b.restore_session(&loaded);
+    b.restore_session(&loaded, false);
 
     assert_eq!(b.active, "Road Trip");
     assert_eq!(b.current_index(), Some(1), "resume on the same track");
@@ -1037,12 +1037,44 @@ fn session_saved_while_paused_restores_paused() {
         4,
         10,
     );
-    b.restore_session(&music_player::session::load(&session_path).unwrap());
+    b.restore_session(&music_player::session::load(&session_path).unwrap(), false);
     assert_eq!(b.current_index(), Some(0));
     assert!(
         b.audio.is_paused(),
         "reopening a paused session must not blast the room"
     );
+}
+
+#[test]
+fn start_paused_beats_a_session_that_was_playing() {
+    let _serial = helpers::audio_lock();
+    let (dir, store) = session_fixture("session-start-paused");
+    let session_path = music_player::session::path_for(store.dir());
+
+    let mut a = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        42,
+        false,
+        4,
+        10,
+    );
+    a.open_playlist("Road Trip");
+    a.play_selected();
+    assert!(a.session().was_playing);
+    music_player::session::save(&session_path, &a.session());
+
+    // Relaunching with --start-paused must load the track without opening a
+    // sound window, whatever the session said.
+    let mut b = App::new(
+        music_player::storage::Store::open_at(dir.join("cfg")).unwrap(),
+        42,
+        false,
+        4,
+        10,
+    );
+    b.restore_session(&music_player::session::load(&session_path).unwrap(), true);
+    assert_eq!(b.current_index(), Some(0), "the track still comes back");
+    assert!(b.audio.is_paused(), "--start-paused wins over was_playing");
 }
 
 #[test]
@@ -1060,7 +1092,7 @@ fn session_for_a_deleted_playlist_degrades_to_an_empty_start() {
         track_index: Some(3),
         ..Default::default()
     };
-    b.restore_session(&s);
+    b.restore_session(&s, false);
     assert!(b.playlist.is_empty(), "no panic, just nothing to resume");
 
     // And a session pointing at a track that was removed from the playlist.
@@ -1069,7 +1101,7 @@ fn session_for_a_deleted_playlist_degrades_to_an_empty_start() {
         track_index: Some(99),
         ..Default::default()
     };
-    b.restore_session(&s);
+    b.restore_session(&s, false);
     assert_eq!(b.active, "Road Trip", "the playlist still opens");
     assert!(
         b.audio.playing_index().is_none(),
@@ -1425,7 +1457,7 @@ fn the_column_choice_survives_a_restart() {
 
     let mut b = app_in(&dir, 2);
     assert!(!b.cols.year, "a fresh app starts on the default columns");
-    b.restore_session(&music_player::session::load(&path).unwrap());
+    b.restore_session(&music_player::session::load(&path).unwrap(), false);
     assert!(
         b.cols.year && b.cols.album,
         "the choice comes back with the session"

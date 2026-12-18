@@ -91,7 +91,10 @@ impl App {
     /// same track and position, and restore the mixer and play modes. Anything
     /// that no longer exists (deleted playlist, removed track) degrades
     /// gracefully - at worst the app simply starts empty.
-    pub fn restore_session(&mut self, s: &Session) {
+    ///
+    /// `force_paused` is `--start-paused`: the track loads without opening a
+    /// sound window, even when the session was playing when it was saved.
+    pub fn restore_session(&mut self, s: &Session, force_paused: bool) {
         // Column choice applies whether or not a playlist comes back with
         // the session.
         self.cols = s.cols;
@@ -118,14 +121,16 @@ impl App {
         };
         if let Some(i) = idx {
             if self.queue.jump_to(i).is_some() {
-                // A session that was paused loads paused: the paused flag is
-                // part of the play command, so the sink never opens a sound
-                // window before the user presses play.
-                self.start_current_with(|app| app.queue.current(), !s.was_playing);
+                // A session that was paused - or a --start-paused launch -
+                // loads paused: the paused flag is part of the play command,
+                // so the sink never opens a sound window before the user
+                // presses play.
+                let paused = force_paused || !s.was_playing;
+                self.start_current_with(|app| app.queue.current(), paused);
                 if s.position_ms > 0 {
                     self.audio.seek(Duration::from_millis(s.position_ms));
                 }
-                if !s.was_playing {
+                if paused {
                     self.status = format!("Resumed {name} - space to play");
                 } else {
                     self.status = format!("Resumed {name}");

@@ -690,8 +690,9 @@ pub fn run_tui(app: &mut App) -> crate::error::Result<()> {
                 app.adopt_startup(&path, tracks, st.new_playlist.as_deref());
             }
         }
-        if st.resumed && !st.paused {
-            // restore_session already picked the track, position and state.
+        if st.resumed {
+            // restore_session already picked the track, position and state,
+            // --start-paused included.
         } else if !st.paused && !app.playlist.is_empty() {
             app.play_selected();
         } else if st.paused {

@@ -23,9 +23,11 @@ pub struct Options {
     pub new_playlist: Option<String>,
     pub start_paused: bool,
     pub shuffle: bool,
-    pub repeat: Repeat,
-    /// 0.0 - 1.0
-    pub volume: f32,
+    /// None when --repeat was not given, so a restored session keeps its own
+    /// mode instead of the default.
+    pub repeat: Option<Repeat>,
+    /// 0.0 - 1.0; None when --volume was not given, for the same reason.
+    pub volume: Option<f32>,
     pub config: PathBuf,
     /// Read durations/tags during the startup scan. On by default: it is what
     /// fills the Length column. `--no-probe` skips it for very large libraries.
@@ -51,8 +53,8 @@ impl Default for Options {
             new_playlist: None,
             start_paused: false,
             shuffle: false,
-            repeat: Repeat::Off,
-            volume: 1.0,
+            repeat: None,
+            volume: None,
             config: default_config_path(),
             probe: true,
             max_depth: 6,
@@ -94,7 +96,7 @@ pub fn parse<I: Iterator<Item = String>>(argv: &mut I) -> Result<Command> {
             "--shuffle" => opts.shuffle = true,
             "--repeat" => {
                 let v = value(argv, "--repeat")?;
-                opts.repeat = match v.as_str() {
+                opts.repeat = Some(match v.as_str() {
                     "off" | "none" => Repeat::Off,
                     "all" | "on" | "playlist" => Repeat::All,
                     "one" | "track" => Repeat::One,
@@ -103,7 +105,7 @@ pub fn parse<I: Iterator<Item = String>>(argv: &mut I) -> Result<Command> {
                             "--repeat takes off|all|one, got {other}"
                         )))
                     }
-                };
+                });
             }
             "--volume" => {
                 let raw = value(argv, "--volume")?;
@@ -114,7 +116,7 @@ pub fn parse<I: Iterator<Item = String>>(argv: &mut I) -> Result<Command> {
                 if !(0.0..=100.0).contains(&v) {
                     return Err(Error::Other("--volume must be between 0 and 100".into()));
                 }
-                opts.volume = v / 100.0;
+                opts.volume = Some(v / 100.0);
             }
             "--config" => opts.config = PathBuf::from(value(argv, "--config")?),
             "--probe" => opts.probe = true,

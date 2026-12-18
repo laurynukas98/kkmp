@@ -50,21 +50,13 @@ fn run(opts: Options) -> Result<()> {
 
     let mut app = App::new(store, seed, opts.probe, opts.max_depth, opts.seek_step);
 
-    // Startup options are applied to the same state the TUI edits at runtime.
-    match opts.repeat {
-        Repeat::Off => app.set_repeat(RepeatMode::Off),
-        Repeat::All => app.set_repeat(RepeatMode::All),
-        Repeat::One => app.set_repeat(RepeatMode::One),
-    }
-    app.set_volume(opts.volume);
-
     // Without explicit --load/folder arguments, pick up the last session:
-    // same playlist, same track, same position. CLI arguments always win.
+    // same playlist, same track, same position.
     let mut resumed = false;
     if opts.load.is_none() && opts.source.is_none() {
         let path = music_player::session::path_for(app.store.dir());
         if let Some(s) = music_player::session::load(&path) {
-            app.restore_session(&s);
+            app.restore_session(&s, opts.start_paused);
             resumed = !app.playlist.is_empty();
         }
     }
@@ -72,8 +64,25 @@ fn run(opts: Options) -> Result<()> {
     if let Some(name) = &opts.load {
         app.open_playlist(name);
     }
+
+    // Startup options are applied to the same state the TUI edits at runtime.
+    // They come after the restore so that what was typed on the command line
+    // always wins over what the saved session carries.
+    if let Some(v) = opts.volume {
+        app.set_volume(v);
+    }
+    match opts.repeat {
+        Some(Repeat::Off) => app.set_repeat(RepeatMode::Off),
+        Some(Repeat::All) => app.set_repeat(RepeatMode::All),
+        Some(Repeat::One) => app.set_repeat(RepeatMode::One),
+        None => {}
+    }
     if opts.shuffle {
         app.set_shuffle(true);
+    }
+    if opts.shuffle_seed != 0 {
+        // An explicit --seed beats the one the session restored.
+        app.queue.reseed(opts.shuffle_seed);
     }
     // The scan and the play decision both need the terminal first: the scan
     // runs behind a loading screen, the decision waits for the real playlist.
