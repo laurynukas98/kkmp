@@ -713,3 +713,36 @@ fn a_stream_shows_live_and_keeps_its_station_name() {
         "the station's own name stands in until the stream speaks"
     );
 }
+
+#[test]
+fn the_silent_notice_steps_out_of_the_way_while_playing() {
+    // A headless host runs on the simulated transport. The notice says so at
+    // idle, but a box sitting over the list for the whole session would hide
+    // the very tracks it is meant to sit beside: once something plays, the
+    // moving position bar is the signal.
+    let mut a = populated("list");
+    // The forced-silent test host starts with an "audio unavailable" error,
+    // which the event loop clears after 8 seconds; what remains is the grey
+    // notice. Settle directly into that steady state instead of waiting it
+    // out. A host with a live device never shows the notice at all.
+    if !a.audio.audio_dead() {
+        return;
+    }
+    a.error = None;
+    a.shown_error = None;
+
+    let idle = render(&mut a, 100, 24);
+    assert!(
+        idle.contains("no audio device"),
+        "idle carries the notice:\n{}",
+        idle.dump()
+    );
+
+    a.audio.set_playing_index(0);
+    let playing = render(&mut a, 100, 24);
+    assert!(
+        !playing.contains("no audio device"),
+        "playing must not cover the list:\n{}",
+        playing.dump()
+    );
+}

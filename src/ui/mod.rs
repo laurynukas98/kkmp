@@ -156,7 +156,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     if let Some(e) = &app.shown_error {
         draw_notice(f, e, area, Color::Red, " error ");
-    } else if app.audio.audio_dead() && app.error.is_none() {
+    } else if app.audio.audio_dead()
+        && app.error.is_none()
+        // A box over the list for the whole session is not information, it
+        // is an obstruction: the idle frames already carried the notice, and
+        // while something plays the moving position bar is the signal.
+        && !(app.audio.playing_index().is_some() && !app.audio.is_paused())
+    {
         // A panicked worker is not a missing device: say what actually
         // happened instead of promising simulated playback that never comes.
         let (text, color) = if app.audio.worker_lost() {
