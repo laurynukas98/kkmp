@@ -415,7 +415,10 @@ impl<R: Read + Send + Sync> Read for IcyReader<R> {
         let mut filled = 0;
         while filled < buf.len() {
             if !self.pending.is_empty() {
-                let take = buf.len().min(self.pending.len());
+                // The space left in `buf`, not its whole length: a previous
+                // pass may already have staged bytes into it, and a socket
+                // read can stage more than the buf can still hold.
+                let take = (buf.len() - filled).min(self.pending.len());
                 for (i, b) in self.pending.drain(..take).enumerate() {
                     buf[filled + i] = b;
                 }
@@ -875,6 +878,39 @@ mod tests {
                 title: "B!?".into()
             })
         );
+    }
+
+    #[test]
+    fn a_partial_fill_is_not_overrun_by_a_bigger_later_read() {
+        // The decoder's buffer can be smaller than what a socket read
+        // stages. A first short read leaves the buf partly staged; the next
+        // read stages more than the buf can still hold -- the copy must
+        // respect the space left, not the whole buf. (Real ICY framing
+        // produced exactly this read pattern and panicked the worker.)
+        struct SmallThenBig {
+            reads: Vec<Vec<u8>>,
+            pos: usize,
+        }
+        impl Read for SmallThenBig {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.reads.len() {
+                    return Ok(0);
+                }
+                let chunk = &self.reads[self.pos];
+                self.pos += 1;
+                let take = buf.len().min(chunk.len());
+                buf[..take].copy_from_slice(&chunk[..take]);
+                Ok(take)
+            }
+        }
+        let inner = SmallThenBig {
+            reads: vec![vec![1u8, 2, 3], vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13]],
+            pos: 0,
+        };
+        let mut reader = IcyReader::new(inner, 0, sink());
+        let mut buf = [0u8; 8];
+        let n = reader.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], &[1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
