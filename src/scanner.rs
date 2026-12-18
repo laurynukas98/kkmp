@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::cue;
+use crate::flac;
 
 use symphonia::core::codecs::CODEC_TYPE_NULL;
 use symphonia::core::formats::{FormatOptions, FormatReader};
@@ -70,20 +71,32 @@ pub fn expand_cues(tracks: Vec<Track>) -> Vec<Track> {
         let sheets = cache
             .entry(container.clone())
             .or_insert_with(|| load_cues(&container, t.entry.is_some()));
-        let sheet = sheets
+        // An external sheet wins; a FLAC that carries the chart inside
+        // itself is the fallback, and only for files on disk - entries
+        // inside an archive are not opened for this.
+        let external = sheets
             .iter()
             .find(|s| s.file.as_deref().is_some_and(|f| cue::same_name(f, &image)))
-            .filter(|s| s.tracks.len() > 1);
+            .filter(|s| s.tracks.len() > 1)
+            .cloned();
+        let embedded = if external.is_none() && t.entry.is_none() && is_flac(&t.path) {
+            flac::embedded_cue(&t.path).filter(|s| s.tracks.len() > 1)
+        } else {
+            None
+        };
+        let sheet = external.or(embedded);
         let Some(sheet) = sheet else {
             out.push(t);
             continue;
         };
         for (i, ct) in sheet.tracks.iter().enumerate() {
-            // The last track's length is the image's - only the probe knows it.
-            let dur = sheet
-                .tracks
-                .get(i + 1)
-                .map(|n| n.offset_ms.saturating_sub(ct.offset_ms));
+            let dur = match sheet.tracks.get(i + 1) {
+                Some(n) => Some(n.offset_ms.saturating_sub(ct.offset_ms)),
+                // A sheet that knows where the image ends - a FLAC lead-out
+                // does - lengths the last pseudo-track exactly; a text sheet
+                // does not, and only the probe knows it.
+                None => sheet.end_ms.map(|e| e.saturating_sub(ct.offset_ms)),
+            };
             out.push(Track {
                 path: t.path.clone(),
                 entry: t.entry.clone(),
@@ -147,6 +160,11 @@ fn load_cues(container: &Path, in_archive: bool) -> Vec<cue::CueSheet> {
         }
     }
     out
+}
+
+fn is_flac(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("flac"))
 }
 
 /// `depth` counts how many directories deep the *contents* being listed are,
@@ -645,6 +663,58 @@ FILE \"img.wav\" WAVE
         let tracks = scan_dir(&dir, 1);
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].start_offset_ms, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A minimal FLAC carrying a three-track CUESHEET block: 44.1 kHz,
+    /// tracks at 0, 15 s and 30 s, lead-out at 45 s.
+    fn embedded_cue_flac() -> Vec<u8> {
+        fn track(offset: u64, number: u8) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&offset.to_be_bytes());
+            v.push(number);
+            v.extend_from_slice(&[0u8; 12]); // ISRC
+            v.extend_from_slice(&[0u8; 14]); // type + pre-emphasis + reserved
+            v.push(1); // one index point
+            v.extend_from_slice(&0u64.to_be_bytes());
+            v.push(1);
+            v.extend_from_slice(&[0u8; 3]);
+            v
+        }
+        let mut chart = vec![0u8; 128]; // catalog
+        chart.extend_from_slice(&0u64.to_be_bytes()); // lead-in
+        chart.extend_from_slice(&[0u8; 259]); // CD flag + reserved
+        chart.push(4); // three tracks plus the lead-out
+        chart.extend(track(0, 1));
+        chart.extend(track(661_500, 2));
+        chart.extend(track(1_323_000, 3));
+        chart.extend(track(1_984_500, 170));
+        let mut info = vec![0u8; 34];
+        info[10..14].copy_from_slice(&(44_100u32 << 12).to_be_bytes());
+        let mut out = b"fLaC".to_vec();
+        out.push(0);
+        out.extend_from_slice(&(info.len() as u32).to_be_bytes()[1..]);
+        out.extend_from_slice(&info);
+        out.push(0x80 | 5);
+        out.extend_from_slice(&(chart.len() as u32).to_be_bytes()[1..]);
+        out.extend_from_slice(&chart);
+        out
+    }
+
+    #[test]
+    fn an_embedded_cue_splits_a_flac_like_a_sibling_sheet() {
+        let dir = std::env::temp_dir().join(format!("kkmp_embedded_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("album.flac"), embedded_cue_flac()).unwrap();
+        let tracks = scan_dir(&dir, 1);
+        assert_eq!(tracks.len(), 3, "the embedded chart splits the file");
+        assert_eq!(tracks[0].title.as_deref(), Some("Track 01"));
+        assert_eq!(tracks[0].start_offset_ms, Some(0));
+        assert_eq!(tracks[1].start_offset_ms, Some(15_000));
+        assert_eq!(tracks[1].duration_ms, Some(15_000));
+        // The lead-out gives the last track an exact length.
+        assert_eq!(tracks[2].duration_ms, Some(15_000));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

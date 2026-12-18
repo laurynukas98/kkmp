@@ -31,6 +31,11 @@ pub struct CueSheet {
     /// own PERFORMER fall back to it.
     pub artist: Option<String>,
     pub tracks: Vec<CueTrack>,
+    /// Where the image ends, in milliseconds, when the sheet knows it. A
+    /// sheet parsed from text never does - only the probe or a FLAC lead-out
+    /// track can say - so this is `None` for those and lets the scanner give
+    /// the last pseudo-track an exact length instead of "unknown".
+    pub end_ms: Option<u64>,
 }
 
 /// Decode cue-sheet bytes: UTF-8 with or without a BOM, or UTF-16 LE/BE with
@@ -66,6 +71,7 @@ pub fn parse(text: &str) -> Option<CueSheet> {
         album: None,
         artist: None,
         tracks: Vec::new(),
+        end_ms: None,
     };
     for raw in text.lines() {
         let line = raw.trim();
