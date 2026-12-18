@@ -41,6 +41,40 @@ jobs:
       - name: Real TUI in a real pty
         run: ./scripts/check.sh --pty-only
 
+  # The README promises Windows works; this job holds that promise on every
+  # push. The pty driver and the demo library are unix-only tools, so this is
+  # the portable part of the gate: the same fmt, clippy and test commands the
+  # ubuntu job runs through check.sh, with the same forced silent audio.
+  windows:
+    name: fmt + clippy + test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: rustfmt
+        run: cargo fmt --check
+
+      - name: clippy
+        run: cargo clippy --release --all-targets -- -D warnings
+
+      - name: tests
+        env:
+          KKMP_NO_AUDIO: "1"
+        run: cargo test --release
+
   # Cargo.toml declares rust-version 1.89; the stable job above would not
   # notice a dependency raising its floor. This one does.
   msrv:
