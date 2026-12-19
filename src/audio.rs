@@ -86,6 +86,10 @@ struct Shared {
     /// What a live stream most recently said it is playing. Cleared whenever
     /// a new track loads, so a file never inherits the last station's title.
     radio_meta: Arc<Mutex<Option<crate::stream::RadioMeta>>>,
+    /// What the current station says it broadcasts - rate, bitrate, channels.
+    /// Stated once when the stream opens and cleared with [`Self::radio_meta`],
+    /// because it belongs to one connection rather than to the playlist.
+    broadcast: Arc<Mutex<Option<crate::stream::Broadcast>>>,
     /// Latest spectrum for the header equalizer, published by the playback
     /// thread and read once per UI frame. An Arc so the sample tap on the
     /// playback thread can hold a handle.
@@ -698,6 +702,21 @@ impl Audio {
         lock(&self.shared.radio_meta).clone()
     }
 
+    /// What the live station stated about its own broadcast when it opened:
+    /// rate, bitrate and channels. None for files, and none for a station
+    /// that states nothing.
+    pub fn broadcast(&self) -> Option<crate::stream::Broadcast> {
+        lock(&self.shared.broadcast).clone()
+    }
+
+    /// Record what a station says it broadcasts. The playback worker calls
+    /// this the moment a stream opens; it is public because it is the only
+    /// way in, and a test that wants to see what the UI does with a station's
+    /// stated numbers has no socket to open.
+    pub fn note_broadcast(&self, broadcast: crate::stream::Broadcast) {
+        *lock(&self.shared.broadcast) = Some(broadcast);
+    }
+
     pub fn audio_dead(&self) -> bool {
         self.shared.audio_dead.load(Ordering::SeqCst)
     }
@@ -836,8 +855,10 @@ fn worker(rx: Receiver<Cmd>, events: Sender<Event>, shared: Arc<Shared>, sink: S
             Phase::Load(track) => {
                 let TrackRef { path, entry, span } = track;
                 // A new track replaces whatever the last stream said it was
-                // playing; files simply leave the slot empty.
+                // playing; files simply leave the slot empty. The broadcast
+                // goes with it: it describes one connection, not the queue.
                 *lock(&shared.radio_meta) = None;
+                *lock(&shared.broadcast) = None;
                 // From here until the source is appended the track is loading:
                 // a solid 7z entry can take seconds to decompress.
                 shared.loading.store(true, Ordering::SeqCst);
@@ -1023,7 +1044,18 @@ fn open_decoder(
         // A stream URL: connect, strip the metadata blocks out of the byte
         // flow, and hand the audio bytes to the same demuxer files use.
         None if crate::stream::is_stream(path) => {
-            crate::stream::file_source(&path.to_string_lossy(), shared.radio_meta.clone()).ok()
+            // The station's description of itself rides in the response
+            // headers, which are gone once the body starts: read them here and
+            // keep them beside the metadata sink.
+            let (source, broadcast) =
+                crate::stream::file_source(&path.to_string_lossy(), shared.radio_meta.clone())
+                    .ok()?;
+            // A station that states nothing leaves the slot empty rather than
+            // filling it with three `None`s that would read as a broadcast.
+            if !broadcast.is_empty() {
+                *lock(&shared.broadcast) = Some(broadcast);
+            }
+            Some(source)
         }
         None => crate::decode::FileSource::open(path).ok(),
         Some(entry) => {
@@ -1043,6 +1075,94 @@ mod tests {
     /// A cue-sheet pseudo-track owns a slice of the image: it starts mid-image
     /// and, crucially, stops where the sheet says - the image's remaining
     /// tracks must not keep playing after it.
+    /// A real WAV, because the demuxer probes the bytes it is handed: a
+    /// station that states numbers still has to serve something playable.
+    fn wav_bytes() -> Vec<u8> {
+        let rate = 8_000u32;
+        let samples: Vec<i16> = (0..1_600u32)
+            .map(|i| ((i as f32 * 0.05).sin() * 8_000.0) as i16)
+            .collect();
+        let data_len = (samples.len() * 2) as u32;
+        let mut out: Vec<u8> = Vec::with_capacity(44 + samples.len() * 2);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for sample in samples {
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    /// What a station states in its response headers has to reach the slot the
+    /// UI reads once per frame - and a station that states nothing has to
+    /// leave that slot empty rather than inventing numbers.
+    ///
+    /// Served over a real socket because the headers are read from one; the
+    /// worker itself is not started, so no device and no network are needed.
+    #[test]
+    fn a_stations_stated_numbers_reach_the_slot_the_ui_reads() {
+        // (what the server states, what the slot should hold)
+        let cases: Vec<(&str, Option<crate::stream::Broadcast>)> = vec![
+            (
+                "ice-audio-info: channels=2;samplerate=44100;bitrate=192\r\n",
+                Some(crate::stream::Broadcast {
+                    bitrate_kbps: Some(192),
+                    sample_rate: Some(44100),
+                    channels: Some(2),
+                }),
+            ),
+            (
+                "icy-br: 96\r\n",
+                Some(crate::stream::Broadcast {
+                    bitrate_kbps: Some(96),
+                    sample_rate: None,
+                    channels: None,
+                }),
+            ),
+            ("", None),
+        ];
+
+        for (stated, expected) in cases {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let wav = wav_bytes();
+            let handle = thread::spawn(move || {
+                let mut stream = listener.incoming().next().expect("a connection").unwrap();
+                // Drain the request, or the close below lands on unread bytes
+                // and resets the connection on Windows.
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                use std::io::{Read as _, Write as _};
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: audio/wav\r\n{stated}\r\n");
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&wav);
+                let _ = stream.flush();
+            });
+
+            let shared = Arc::new(Shared::default());
+            let path = PathBuf::from(format!("http://127.0.0.1:{port}/live"));
+            let source = open_decoder(&path, None, &shared);
+            assert!(source.is_some(), "the station served audio: {stated:?}");
+            assert_eq!(
+                lock(&shared.broadcast).clone(),
+                expected,
+                "the slot holds the wrong numbers for {stated:?}"
+            );
+            handle.join().unwrap();
+        }
+    }
+
     #[test]
     fn skip_source_drops_the_offset_and_stops_at_the_span_end() {
         use rodio::source::Source as _;

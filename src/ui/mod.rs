@@ -410,28 +410,52 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
     }
 }
 
-/// Technical detail of the current track for the header: sample rate,
-/// average encoded bitrate and played size. Empty when nothing is known
-/// yet (unsampled tracks, no duration).
+/// Technical detail of the current track for the header. A file is measured
+/// from the bytes played - sample rate, average encoded bitrate, played
+/// size. A station states its own numbers when the stream opens, and there
+/// are no bytes played to measure yet. Empty when nothing is known.
 fn track_stats(app: &App) -> String {
     let Some(t) = app.current_track() else {
         return String::new();
     };
     let mut parts: Vec<String> = Vec::new();
-    if let Some(hz) = t.sample_rate {
-        parts.push(fmt_hz(hz));
-    }
-    if let (Some(size), Some(dur)) = (t.file_size, t.duration()) {
-        if !dur.is_zero() {
-            parts.push(fmt_bitrate(size, dur));
+    if t.is_stream() {
+        if let Some(broadcast) = app.audio.broadcast() {
+            parts.extend(stream_stats(&broadcast));
         }
-        parts.push(fmt_bytes(size));
+    } else {
+        if let Some(hz) = t.sample_rate {
+            parts.push(fmt_hz(hz));
+        }
+        if let (Some(size), Some(dur)) = (t.file_size, t.duration()) {
+            if !dur.is_zero() {
+                parts.push(fmt_bitrate(size, dur));
+            }
+            parts.push(fmt_bytes(size));
+        }
     }
     if parts.is_empty() {
         String::new()
     } else {
         format!("  {}", parts.join("  "))
     }
+}
+
+/// What a station's stated broadcast reads like beside the song: rate, then
+/// bitrate, then channels. A station that states nothing contributes nothing
+/// rather than a row of blanks.
+pub fn stream_stats(broadcast: &crate::stream::Broadcast) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(hz) = broadcast.sample_rate {
+        parts.push(fmt_hz(hz));
+    }
+    if let Some(kbps) = broadcast.bitrate_kbps {
+        parts.push(fmt_kbps(f64::from(kbps)));
+    }
+    if let Some(channels) = broadcast.channels {
+        parts.push(fmt_channels(channels));
+    }
+    parts
 }
 
 /// 44100 -> "44.1kHz", 48000 -> "48kHz", odd rates keep their Hz value.
@@ -452,11 +476,24 @@ pub fn fmt_hz(hz: u32) -> String {
 
 /// Average encoded bitrate: played bytes over duration.
 fn fmt_bitrate(size: u64, dur: std::time::Duration) -> String {
-    let kbps = size as f64 * 8.0 / dur.as_secs_f64() / 1000.0;
+    fmt_kbps(size as f64 * 8.0 / dur.as_secs_f64() / 1000.0)
+}
+
+/// A bitrate as a listener reads one: "192kbps", "1.0Mbps".
+pub fn fmt_kbps(kbps: f64) -> String {
     if kbps >= 1000.0 {
         format!("{:.1}Mbps", kbps / 1000.0)
     } else {
         format!("{kbps:.0}kbps")
+    }
+}
+
+/// Channel count as a listener would say it. Anything unusual keeps its number.
+pub fn fmt_channels(channels: u8) -> String {
+    match channels {
+        1 => "mono".to_string(),
+        2 => "stereo".to_string(),
+        n => format!("{n} channels"),
     }
 }
 
