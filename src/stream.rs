@@ -35,6 +35,103 @@ pub struct RadioMeta {
     pub title: String,
 }
 
+/// What the station said about its own broadcast in the response headers.
+///
+/// A station states these once, when the stream opens. A quiet one states
+/// nothing and every field stays `None`: nothing here is guessed at. The
+/// numbers are also the station's own configuration rather than measured
+/// output, which is why they sit beside the song instead of among the file
+/// stats that are measured from the bytes actually played.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Broadcast {
+    /// Kilobits per second.
+    pub bitrate_kbps: Option<u32>,
+    /// Hertz.
+    pub sample_rate: Option<u32>,
+    /// Discrete channels: 1 mono, 2 stereo.
+    pub channels: Option<u8>,
+}
+
+/// Ceilings, not station rules: past these a stated number is junk that
+/// reached the header by accident, and printing it would read worse than
+/// printing nothing at all.
+const MAX_BITRATE_KBPS: u32 = 3_200;
+const MAX_SAMPLE_RATE: u32 = 768_000;
+const MAX_CHANNELS: u32 = 8;
+
+impl Broadcast {
+    /// Read the broadcast out of a response's headers.
+    ///
+    /// Two spellings of the same block are in the wild - Icecast documents
+    /// `icy-audio-info`, libshout writes `ice-audio-info` - and the keys
+    /// inside arrive prefixed three ways (`bitrate`, `ice-bitrate`,
+    /// `icy-bitrate`). Matching the shape rather than any one server's exact
+    /// spelling is the whole trick: no station is named here, and neither is
+    /// any mount.
+    pub fn from_headers(headers: &[(String, String)]) -> Self {
+        let mut found = Broadcast::default();
+        for (name, value) in headers {
+            if name != "ice-audio-info" && name != "icy-audio-info" {
+                continue;
+            }
+            for pair in value.split(';') {
+                let (key, raw) = match pair.split_once('=') {
+                    Some(kv) => kv,
+                    None => continue,
+                };
+                let Ok(stated) = raw.trim().parse::<u32>() else {
+                    continue;
+                };
+                let lowered = key.trim().to_ascii_lowercase();
+                let key = lowered
+                    .strip_prefix("ice-")
+                    .or_else(|| lowered.strip_prefix("icy-"))
+                    .unwrap_or(lowered.as_str());
+                match key {
+                    "bitrate" => found.bitrate_kbps = stated_within(stated, MAX_BITRATE_KBPS),
+                    "samplerate" => found.sample_rate = stated_within(stated, MAX_SAMPLE_RATE),
+                    "channels" => {
+                        found.channels =
+                            stated_within(stated, MAX_CHANNELS).and_then(|c| u8::try_from(c).ok())
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Where both speak, the block wins: two sources disagreeing about one
+        // number is worse than picking one. The legacy single-value headers
+        // fill only what the block left out.
+        if found.bitrate_kbps.is_none() {
+            found.bitrate_kbps =
+                header_number(headers, "icy-br").and_then(|n| stated_within(n, MAX_BITRATE_KBPS));
+        }
+        if found.sample_rate.is_none() {
+            found.sample_rate =
+                header_number(headers, "icy-sr").and_then(|n| stated_within(n, MAX_SAMPLE_RATE));
+        }
+        found
+    }
+
+    /// True when the station stated nothing at all.
+    pub fn is_empty(&self) -> bool {
+        *self == Broadcast::default()
+    }
+}
+
+/// A stated number, or nothing: zero is what a server sends when it does not
+/// know, and anything past the ceiling is not something a station broadcasts.
+fn stated_within(value: u32, limit: u32) -> Option<u32> {
+    (1..=limit).contains(&value).then_some(value)
+}
+
+/// One numeric header. Names arrive lowercased from [`read_response`].
+fn header_number(headers: &[(String, String)], name: &str) -> Option<u32> {
+    headers
+        .iter()
+        .find(|(k, _)| k == name)
+        .and_then(|(_, v)| v.trim().parse::<u32>().ok())
+}
+
 /// Why a stream could not be opened.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StreamError {
@@ -608,12 +705,13 @@ impl<R: Read + Send + Sync> MediaSource for IcyReader<R> {
 }
 
 /// Open `url` and return the stream's audio bytes, metadata stripped and
-/// published to `sink`. An `https://` station is verified against the bundled
-/// Mozilla roots.
+/// published to `sink`, together with whatever the station said about its
+/// broadcast in the response headers. An `https://` station is verified
+/// against the bundled Mozilla roots.
 pub fn open_stream(
     url: &str,
     sink: Arc<Mutex<Option<RadioMeta>>>,
-) -> Result<IcyReader<SocketBody>, StreamError> {
+) -> Result<(IcyReader<SocketBody>, Broadcast), StreamError> {
     open_stream_with_roots(url, sink, default_roots())
 }
 
@@ -629,7 +727,7 @@ fn open_stream_with_roots(
     url: &str,
     sink: Arc<Mutex<Option<RadioMeta>>>,
     roots: RootCertStore,
-) -> Result<IcyReader<SocketBody>, StreamError> {
+) -> Result<(IcyReader<SocketBody>, Broadcast), StreamError> {
     let mut target = parse_url(url).map_err(StreamError::BadUrl)?;
     let mut redirects = 0;
     loop {
@@ -700,6 +798,8 @@ fn open_stream_with_roots(
         let chunked = lower("transfer-encoding")
             .map(|v| v.to_ascii_lowercase().contains("chunked"))
             .unwrap_or(false);
+        // Read once, here: the headers are gone the moment the body starts.
+        let broadcast = Broadcast::from_headers(&headers);
 
         let body = if chunked {
             SocketBody::Chunked(ChunkedReader::new(PrebufReader {
@@ -712,7 +812,7 @@ fn open_stream_with_roots(
                 prebuf,
             }
         };
-        return Ok(IcyReader::new(body, metaint, sink));
+        return Ok((IcyReader::new(body, metaint, sink), broadcast));
     }
 }
 
@@ -808,12 +908,13 @@ fn read_response(stream: &mut impl Read) -> Result<Response, String> {
 pub fn file_source(
     url: &str,
     sink: Arc<Mutex<Option<RadioMeta>>>,
-) -> Result<crate::decode::FileSource, crate::decode::DecodeError> {
-    let stream =
+) -> Result<(crate::decode::FileSource, Broadcast), crate::decode::DecodeError> {
+    let (stream, broadcast) =
         open_stream(url, sink).map_err(|e| crate::decode::DecodeError::Io(e.to_string()))?;
     // No extension hint: a stream's URL says nothing about its codec, so the
     // demuxer probes the bytes themselves.
-    crate::decode::FileSource::open_reader(stream, None)
+    let source = crate::decode::FileSource::open_reader(stream, None)?;
+    Ok((source, broadcast))
 }
 
 #[cfg(test)]
@@ -1211,7 +1312,11 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let handle = serve(listener, |mut stream| {
             stream
-                .write_all(b"ICY 200 OK\r\ncontent-type: audio/mpeg\r\nicy-metaint: 16\r\n\r\n")
+                .write_all(
+                    b"ICY 200 OK\r\ncontent-type: audio/mpeg\r\nicy-metaint: 16\r\n\
+                      ice-audio-info: channels=2;samplerate=44100;bitrate=192\r\n\
+                      icy-br: 192\r\n\r\n",
+                )
                 .unwrap();
             stream.write_all(&[7u8; 16]).unwrap();
             // Real framing: the length byte is in units of 16. "Artist -
@@ -1227,7 +1332,8 @@ mod tests {
         });
 
         let s = sink();
-        let mut reader = open_stream(&format!("http://127.0.0.1:{port}/radio"), s.clone()).unwrap();
+        let (mut reader, broadcast) =
+            open_stream(&format!("http://127.0.0.1:{port}/radio"), s.clone()).unwrap();
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
         assert_eq!(out.len(), 32, "two metaint-sized chunks of audio");
@@ -1239,6 +1345,17 @@ mod tests {
                 artist: Some("Artist".into()),
                 title: "Title".into()
             })
+        );
+        // What the server stated about its own broadcast arrives with the
+        // audio, through the same open: the numbers are read once and the
+        // headers do not survive into the body.
+        assert_eq!(
+            broadcast,
+            Broadcast {
+                bitrate_kbps: Some(192),
+                sample_rate: Some(44100),
+                channels: Some(2),
+            }
         );
         handle.join().unwrap();
     }
@@ -1265,7 +1382,7 @@ mod tests {
         });
 
         let s = sink();
-        let mut reader = open_stream(&format!("http://127.0.0.1:{first_port}/x"), s).unwrap();
+        let (mut reader, _) = open_stream(&format!("http://127.0.0.1:{first_port}/x"), s).unwrap();
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
         assert_eq!(out, vec![3u8; 8]);
@@ -1418,7 +1535,7 @@ srv.close()
         // Trust the throwaway certificate, then open the stream for real.
         let mut roots = RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
-        let mut reader =
+        let (mut reader, _) =
             open_stream_with_roots(&format!("https://localhost:{port}/live"), sink(), roots)
                 .expect("the https stream opens");
 
@@ -1456,5 +1573,89 @@ srv.close()
 
         let _ = child.wait();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Header pairs the way [`read_response`] hands them over: names already
+    /// lowercased and values trimmed.
+    fn hdrs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_station_states_its_broadcast_in_either_spelling() {
+        // Icecast documents `icy-audio-info`; libshout writes `ice-audio-info`.
+        // Both carry the same block, and a client that only knows one spelling
+        // silently loses the rate and the channels on the other.
+        let block = "channels=2;samplerate=48000;bitrate=320";
+        for name in ["ice-audio-info", "icy-audio-info"] {
+            assert_eq!(
+                Broadcast::from_headers(&hdrs(&[(name, block)])),
+                Broadcast {
+                    bitrate_kbps: Some(320),
+                    sample_rate: Some(48000),
+                    channels: Some(2),
+                },
+                "{name} was not read"
+            );
+        }
+    }
+
+    #[test]
+    fn keys_are_read_whatever_prefix_the_server_put_on_them() {
+        // Three prefixes turn up in the wild for the same three numbers.
+        for key in ["bitrate", "ice-bitrate", "icy-bitrate"] {
+            let headers = hdrs(&[(
+                "ice-audio-info",
+                &format!("{key}=128;ice-channels=1;ICY-SAMPLERATE= 22050 "),
+            )]);
+            assert_eq!(
+                Broadcast::from_headers(&headers),
+                Broadcast {
+                    bitrate_kbps: Some(128),
+                    sample_rate: Some(22050),
+                    channels: Some(1),
+                },
+                "{key} was not matched"
+            );
+        }
+    }
+
+    #[test]
+    fn a_legacy_header_fills_what_the_block_left_out() {
+        // `icy-br` and `icy-sr` predate the block and are read by servers
+        // themselves, so they are worth falling back to - but only for the
+        // fields the block did not state.
+        let headers = hdrs(&[
+            ("ice-audio-info", "bitrate=192"),
+            ("icy-br", "320"),
+            ("icy-sr", "44100"),
+        ]);
+        assert_eq!(
+            Broadcast::from_headers(&headers),
+            Broadcast {
+                bitrate_kbps: Some(192),
+                sample_rate: Some(44100),
+                channels: None,
+            },
+            "the block must win where both speak, and icy-sr must still fill the rate"
+        );
+    }
+
+    #[test]
+    fn a_quiet_station_states_nothing_rather_than_something_wrong() {
+        // Zero is what a server sends when it does not know; junk is what
+        // reaches a header by accident. Neither is a number worth printing.
+        for value in ["0", "", "abc", "99999999"] {
+            let headers = hdrs(&[("ice-audio-info", &format!("bitrate={value};samplerate=0"))]);
+            assert!(
+                Broadcast::from_headers(&headers).is_empty(),
+                "{value:?} was taken for a broadcast"
+            );
+        }
+        assert!(Broadcast::from_headers(&hdrs(&[("icy-name", "Example Radio")])).is_empty());
+        assert!(Broadcast::default().is_empty());
     }
 }

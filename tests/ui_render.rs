@@ -4,6 +4,7 @@
 //! that silently shows nothing.
 
 use music_player::app::{App, GroupBy, Mode, Tab};
+use music_player::stream::Broadcast;
 use music_player::track::Track;
 
 mod helpers;
@@ -785,4 +786,91 @@ fn the_now_playing_tab_draws_group_separators() {
             s.dump()
         );
     }
+}
+
+/// A station states its rate, bitrate and channels when it opens, and they
+/// ride in the slot the file stats use: the same right-aligned detail beside
+/// the song, reading the same way.
+#[test]
+fn a_station_states_its_rate_bitrate_and_channels() {
+    let mut a = app("broadcast-render");
+    let mut t = Track::new("https://radio.example/live");
+    t.title = Some("Station Nine".into());
+    a.playlist.add(t);
+    a.queue.note_added();
+    a.rebuild_rows();
+    a.audio.set_playing_index(0);
+    a.audio.note_broadcast(Broadcast {
+        bitrate_kbps: Some(192),
+        sample_rate: Some(44100),
+        channels: Some(2),
+    });
+
+    a.tab = Tab::NowPlaying;
+    let now = render(&mut a, 100, 24);
+    let text = now.dump();
+    for wanted in ["44.1kHz", "192kbps", "stereo"] {
+        assert!(
+            now.contains(wanted),
+            "{wanted} is missing from Now Playing:\n{text}"
+        );
+    }
+    // The numbers belong to the station now playing, never to the list entry:
+    // the row keeps the name it was added under.
+    a.tab = Tab::Tracks;
+    let list = render(&mut a, 100, 24);
+    let row = list
+        .lines
+        .iter()
+        .find(|l| l.contains("Unknown artist"))
+        .expect("the station's row is drawn");
+    assert!(
+        !row.contains("kbps") && !row.contains("kHz"),
+        "the row must keep showing the station, not its broadcast:\n{}",
+        list.dump()
+    );
+}
+
+/// A station that says nothing about its broadcast gets no numbers rather
+/// than a row of blanks, and a channel count nobody uses keeps its number.
+#[test]
+fn a_quiet_station_shows_no_numbers_and_unusual_channels_keep_their_count() {
+    let mut a = app("quiet-broadcast");
+    let mut t = Track::new("https://radio.example/live");
+    t.title = Some("Station Nine".into());
+    a.playlist.add(t);
+    a.queue.note_added();
+    a.rebuild_rows();
+    a.audio.set_playing_index(0);
+
+    a.tab = Tab::NowPlaying;
+    let quiet = render(&mut a, 100, 24);
+    assert!(
+        !quiet.contains("kbps") && !quiet.contains("kHz"),
+        "a station that stated nothing must not invent numbers:\n{}",
+        quiet.dump()
+    );
+
+    let mono = music_player::ui::stream_stats(&Broadcast {
+        bitrate_kbps: Some(64),
+        sample_rate: Some(22050),
+        channels: Some(1),
+    });
+    assert_eq!(
+        mono,
+        // 22.05 kHz is not a round tenth of a kHz, so the rate keeps its Hz.
+        vec!["22050Hz".to_string(), "64kbps".into(), "mono".into()]
+    );
+
+    let unusual = music_player::ui::stream_stats(&Broadcast {
+        bitrate_kbps: None,
+        sample_rate: None,
+        channels: Some(6),
+    });
+    assert_eq!(unusual, vec!["6 channels".to_string()]);
+
+    assert!(
+        music_player::ui::stream_stats(&Broadcast::default()).is_empty(),
+        "a station that stated nothing contributes nothing"
+    );
 }

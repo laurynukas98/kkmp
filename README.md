@@ -169,6 +169,13 @@ entries: the name you give them is theirs for good. What the stream says is
 playing — its Icecast/Shoutcast metadata — shows up in **Now Playing** next
 to a `● LIVE` badge, and never in the list.
 
+A station also states what it broadcasts, in the response headers, and those
+numbers ride beside the song where a file's measured ones ride: `44.1kHz
+192kbps stereo`. They are the station's own configuration rather than a
+measurement of the bytes played, and plenty of stations state nothing at all
+— then there is simply nothing to show. A file's detail is measured, a
+station's is told, and kkmp never fills in what a station did not say.
+
 Both `http://` and `https://` work: kkmp carries its own TLS stack (rustls)
 and checks certificates against the bundled Mozilla roots, so an `https://`
 station is carried in full - and one whose certificate does not verify is
